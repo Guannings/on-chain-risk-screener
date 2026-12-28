@@ -99,10 +99,15 @@ def _resolve_pool(addr: str, forced_chain: Optional[str]) -> _ResolvedPool:
     return _ResolvedPool(
         chain=str(chain),
         pair_address=str(pair_address),
-        base_symbol=(primary.get("baseToken") or {}).get("symbol"),
-        quote_symbol=(primary.get("quoteToken") or {}).get("symbol"),
+        base_symbol=_block(primary.get("baseToken")).get("symbol"),
+        quote_symbol=_block(primary.get("quoteToken")).get("symbol"),
         dex_id=primary.get("dexId"),
     )
+
+
+def _block(x: Any) -> dict[str, Any]:
+    """x when it is a JSON object, otherwise an empty one."""
+    return x if isinstance(x, dict) else {}
 
 
 def _is_zero(x: Any) -> bool:

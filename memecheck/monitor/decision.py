@@ -313,8 +313,10 @@ class Decider:
     def __init__(self, config: DecisionConfig = DEFAULT_CONFIG) -> None:
         self._config = config
         # Consecutive-tick counters for each rule's condition.
-        self._large_event_streak: int = 0
-        self._slow_bleed_streak: int = 0
+        # One count per reference the change is measured against (see state.py):
+        # index 0 the reading at least W old, index 1 the oldest reading inside W.
+        self._large_event_streak: list[int] = [0, 0]
+        self._slow_bleed_streak: list[int] = [0, 0]
 
     @property
     def config(self) -> DecisionConfig:
@@ -345,8 +347,8 @@ class Decider:
         if baseline_pct is not None and (1.0 + baseline_pct / 100.0) < cfg.critical_liq_ratio:
             # Once critical, latch the streaks to "armed" so subsequent
             # ticks of the same severity don't reset the slower paths.
-            self._large_event_streak = max(self._large_event_streak, cfg.large_event_debounce)
-            self._slow_bleed_streak = max(self._slow_bleed_streak, cfg.slow_bleed_debounce)
+            self._large_event_streak = [max(n, cfg.large_event_debounce) for n in self._large_event_streak]
+            self._slow_bleed_streak = [max(n, cfg.slow_bleed_debounce) for n in self._slow_bleed_streak]
             return Decision(
                 action=ACTION_EXECUTE,
                 reason=(
@@ -357,64 +359,69 @@ class Decider:
                 kind=KIND_CRITICAL_FLOOR,
             )
 
-        # ----- 2. Large single event (10s window, with debounce) --------
-        d10 = state.windowed_delta_pct(10)
-        if d10 is not None and d10 <= cfg.large_event_pct:
-            self._large_event_streak += 1
-        else:
-            self._large_event_streak = 0
-
-        # ----- 3. Slow bleed (60s + 300s windows together) --------------
-        d60 = state.windowed_delta_pct(60)
-        d300 = state.windowed_delta_pct(300)
-        slow_bleed_condition = (
-            d60 is not None
-            and d300 is not None
-            and d60 <= cfg.slow_bleed_60s_pct
-            and d300 <= cfg.slow_bleed_300s_pct
-        )
-        if slow_bleed_condition:
-            self._slow_bleed_streak += 1
-        else:
-            self._slow_bleed_streak = 0
-
-        # ----- Resolve to a single decision (most severe wins) ----------
+        # ----- 2 and 3. The windowed rules, once per reference ----------
+        # Each reference has its own count of consecutive ticks. A rule fires when
+        # it fires on either reference; the two are never added into one count.
+        d10s = state.windowed_deltas(10)
+        d60s = state.windowed_deltas(60)
+        d300s = state.windowed_deltas(300)
         best: Decision = Decision(action=ACTION_NONE, reason=None, metrics=metrics)
 
-        if self._large_event_streak >= cfg.large_event_debounce:
-            d = Decision(
-                action=ACTION_EXECUTE,
-                reason=(
-                    f"Large single event: ΔL_10s = {d10:.1f}% "
-                    f"for {self._large_event_streak} consecutive tick(s)"
-                ),
-                metrics=metrics,
-                kind=KIND_LARGE_EVENT,
-            )
-            if d.severity > best.severity:
-                best = d
+        for ref in (0, 1):
+            d10, d60, d300 = d10s[ref], d60s[ref], d300s[ref]
 
-        if slow_bleed_condition:
-            if self._slow_bleed_streak >= cfg.slow_bleed_debounce:
+            # Large single event (10s window, with debounce)
+            if d10 is not None and d10 <= cfg.large_event_pct:
+                self._large_event_streak[ref] += 1
+            else:
+                self._large_event_streak[ref] = 0
+
+            # Slow bleed (60s + 300s windows together)
+            slow_bleed_condition = (
+                d60 is not None
+                and d300 is not None
+                and d60 <= cfg.slow_bleed_60s_pct
+                and d300 <= cfg.slow_bleed_300s_pct
+            )
+            if slow_bleed_condition:
+                self._slow_bleed_streak[ref] += 1
+            else:
+                self._slow_bleed_streak[ref] = 0
+
+            if self._large_event_streak[ref] >= cfg.large_event_debounce:
                 d = Decision(
                     action=ACTION_EXECUTE,
                     reason=(
-                        f"Slow bleed escalated: ΔL_60s={d60:.1f}%, "
-                        f"ΔL_300s={d300:.1f}% for {self._slow_bleed_streak} consecutive tick(s)"
+                        f"Large single event: ΔL_10s = {d10:.1f}% "
+                        f"for {self._large_event_streak[ref]} consecutive tick(s)"
                     ),
                     metrics=metrics,
-                    kind=KIND_SLOW_BLEED,
+                    kind=KIND_LARGE_EVENT,
                 )
-            else:
-                d = Decision(
-                    action=ACTION_ALERT,
-                    reason=(
-                        f"Slow bleed: ΔL_60s={d60:.1f}%, ΔL_300s={d300:.1f}%"
-                    ),
-                    metrics=metrics,
-                    kind=KIND_SLOW_BLEED,
-                )
-            if d.severity > best.severity:
-                best = d
+                if d.severity > best.severity:
+                    best = d
+
+            if slow_bleed_condition:
+                if self._slow_bleed_streak[ref] >= cfg.slow_bleed_debounce:
+                    d = Decision(
+                        action=ACTION_EXECUTE,
+                        reason=(
+                            f"Slow bleed escalated: ΔL_60s={d60:.1f}%, "
+                            f"ΔL_300s={d300:.1f}% for {self._slow_bleed_streak[ref]} consecutive tick(s)"
+                        ),
+                        metrics=metrics,
+                        kind=KIND_SLOW_BLEED,
+                    )
+                else:
+                    d = Decision(
+                        action=ACTION_ALERT,
+                        reason=(
+                            f"Slow bleed: ΔL_60s={d60:.1f}%, ΔL_300s={d300:.1f}%"
+                        ),
+                        metrics=metrics,
+                        kind=KIND_SLOW_BLEED,
+                    )
+                if d.severity > best.severity:
+                    best = d
 
         return best

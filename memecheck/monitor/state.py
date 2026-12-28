@@ -10,7 +10,7 @@ Math (from the design doc):
     L_0                 = baseline (first event we observed when watch started)
     ΔL_W = (L_t - L_{t-W}) / L_{t-W}    over a window of W seconds
 
-ΔL_W is the lower of two readings of "the change over the last W seconds":
+There are two readings of "the change over the last W seconds":
 
   1. against the most recent reading taken at least W seconds before the
      latest one: the last thing known at that moment. It is not used when it
@@ -27,8 +27,15 @@ a rule asking for it on two ticks in a row could not fire. Reference 1 was
 added for that. Reference 2 is kept because without it some falls 0.7.2
 caught would be caught a tick later, or (a fall of 20.3% read against a
 slightly low reading) not at all, and after a gap in the readings
-reference 1 can be too old to use while reference 2 is there. Taking the
-lower of the two, a rule's condition holds whenever it held in 0.7.2.
+reference 1 can be too old to use while reference 2 is there.
+
+The decision engine runs each windowed rule on each reference SEPARATELY,
+with a count of consecutive ticks per reference, and the rule fires when it
+fires on either (`windowed_deltas`). The two are never mixed inside one
+count: a single reading that is too high shows as a fall against
+reference 2 on the next tick and against reference 1 on the tick after,
+and counting those as "two ticks in a row" would fire on a pool that lost
+nothing. `windowed_delta_pct`, the lower of the two, is what is displayed.
 """
 
 from __future__ import annotations
@@ -128,20 +135,27 @@ class MonitorState:
                 return None if ev is cur else ev
         return None
 
-    def windowed_delta_pct(self, window_seconds: float) -> Optional[float]:
-        """ΔL_W as a percentage: the lower of the change against the two references.
+    def windowed_deltas(self, window_seconds: float) -> tuple[Optional[float], Optional[float]]:
+        """ΔL_W as a percentage against each reference, kept apart.
 
-        See the module docstring. None when neither reference is there, or when
-        the ones that are there read zero.
+        (against the reading at least W old, against the oldest reading inside W).
+        Each is None when its reference is not there or reads zero. The rules are
+        run on each of the two separately; see the module docstring.
         """
         cur = self.current
         if cur is None:
-            return None
-        changes = [
-            (cur.liquidity_usd / ref.liquidity_usd - 1.0) * 100.0
-            for ref in (self.reading_before(window_seconds), self.oldest_reading_inside(window_seconds))
-            if ref is not None and ref.liquidity_usd > 0
-        ]
+            return None, None
+
+        def change(ref: Optional[LiquidityEvent]) -> Optional[float]:
+            if ref is None or ref.liquidity_usd <= 0:
+                return None
+            return (cur.liquidity_usd / ref.liquidity_usd - 1.0) * 100.0
+
+        return change(self.reading_before(window_seconds)), change(self.oldest_reading_inside(window_seconds))
+
+    def windowed_delta_pct(self, window_seconds: float) -> Optional[float]:
+        """The lower of the two changes: the figure that is displayed. None when neither is there."""
+        changes = [c for c in self.windowed_deltas(window_seconds) if c is not None]
         return min(changes) if changes else None
 
     def window_covered(self, window_seconds: float) -> bool:

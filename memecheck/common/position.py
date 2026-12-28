@@ -118,6 +118,14 @@ class PositionPlan:
 # ----------------------------- core --------------------------------------
 
 
+class SpotPositionTooLarge(ValueError):
+    """The risk and the stop ask for a spot purchase larger than the account.
+
+    Its own type because it is not a malformed number: `prep` still scans the
+    token when this is the reason no plan can be made.
+    """
+
+
 def compute_plan(
     *,
     account_usd: float,
@@ -190,7 +198,7 @@ def compute_plan(
     # Leverage: caller's value if given; else minimum needed to fit the trade.
     if spot:
         if position_notional > account_usd * (1 + 1e-9):
-            raise ValueError(
+            raise SpotPositionTooLarge(
                 f"risking {risk_pct:g}% with a stop {sl_distance_pct:.2f}% away needs a "
                 f"position of ${position_notional:,.2f}, more than the ${account_usd:,.2f} "
                 "account. A spot purchase cannot be larger than the account: widen the "

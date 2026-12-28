@@ -201,13 +201,40 @@ def test_leverage_funding_or_a_perp_symbol_make_it_a_leveraged_plan(monkeypatch,
     assert plan["liquidation"]["price"] > 0
 
 
-def test_a_spot_position_larger_than_the_account_stops_before_the_scan(monkeypatch, capsys) -> None:
-    calls = fake_scan(monkeypatch, CLEAN)
-    code = cli._run_prep(prep_args(account=1000.0, risk=1.0, entry=1.0, stop=0.999))
+@pytest.mark.parametrize("verdict, code, says", [
+    (HONEYPOT, 2, "The scan above says a HONEYPOT."),
+    (HARD_PASS, 2, "The scan above says HARD PASS."),
+    (NO_DATA, 3, "The scan above says no pool for this address (NO DATA)."),
+    (RISKY, 1, None),
+    (INCOMPLETE, 3, None),
+    (CLEAN, 3, None),
+])
+def test_a_spot_position_larger_than_the_account_is_still_scanned(monkeypatch, capsys, verdict, code, says) -> None:
+    """A stop tighter than the risk percentage asks for a spot purchase larger than the
+    account, so no plan can be made. 0.7.2 scanned before it planned and said HONEYPOT,
+    exit 2, for such a run. The scan still runs: the verdict is not lost behind "no plan"."""
+    calls = fake_scan(monkeypatch, verdict)
+    got = cli._run_prep(prep_args(account=1000.0, risk=1.0, entry=1.0, stop=0.999))
+    out = capsys.readouterr().out
+    assert got == code and calls == [{"addr": ADDR, "chain": None, "buy_size_usd": None}]
+    assert "⛔ NO PLAN" in out and "TRADE PLAN" not in out
+    assert "risking 1% with a stop 0.10% away needs a position of $10,000.00, more than the $1,000.00 account." in out
+    assert (says in out) if says else ("The scan above says" not in out)
+    (row,) = rows()
+    assert (row.refused, row.forced, row.verdict, row.side) == (True, False, verdict, "long")
+    # the same in JSON
+    assert cli._run_prep(prep_args(account=1000.0, risk=1.0, entry=1.0, stop=0.999, as_json=True)) == code
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["verdict"] == verdict and "plan" not in payload
+    assert payload["gate"]["refused"] is True and payload["gate"]["no_plan"].startswith("risking 1% with a stop 0.10% away")
+    assert payload["gate"]["no_pool"] is (verdict == NO_DATA)
+
+
+def test_numbers_the_planner_cannot_use_still_stop_before_the_scan(monkeypatch, capsys) -> None:
+    calls = fake_scan(monkeypatch, HONEYPOT)
+    assert cli._run_prep(prep_args(entry=1.0, stop=1.0)) == 3            # entry equal to stop: not a plan at all
     captured = capsys.readouterr()
-    assert code == 3 and calls == [] and rows() == []
-    assert captured.err.startswith("prep: risking 1% with a stop 0.10% away needs a position of $10,000.00")
-    assert "Traceback" not in captured.err and captured.out == ""
+    assert calls == [] and rows() == [] and captured.err.startswith("prep: ") and captured.out == ""
 
 
 def test_spot_plan_arithmetic() -> None:

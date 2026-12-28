@@ -111,12 +111,14 @@ def derive_reserves(pair: dict[str, Any]) -> Optional[tuple[float, float, float]
     except (TypeError, ValueError, OverflowError):
         return None
 
-    # Both prices have to be positive, finite numbers. "nan" and "1e999" parse as
-    # floats; an infinite priceNative would price the quote token at $0 and make
-    # a full pool read as an empty one.
+    # Both prices have to be finite and not zero, and their ratio (the quote
+    # token's dollar price) positive. "nan" and "1e999" parse as floats; an
+    # infinite priceNative would price the quote token at $0 and make a full pool
+    # read as an empty one. Two negative prices still give a positive quote
+    # price, and 0.7.2 simulated on them, so they are let through.
     if price_usd is None or price_native is None:
         return None
-    if not (_positive(price_usd) and _positive(price_native)):
+    if not (math.isfinite(price_usd) and math.isfinite(price_native) and price_usd and price_native):
         return None
 
     # priceUsd = USD per base token; priceNative = quote per base token
@@ -142,7 +144,7 @@ def derive_reserves(pair: dict[str, Any]) -> Optional[tuple[float, float, float]
     if liq_usd:
         try:
             r_quote = float(liq_usd) / (2 * quote_price_usd)
-            r_base = r_quote / price_native
+            r_base = r_quote / abs(price_native)
         except (TypeError, ValueError, ZeroDivisionError, OverflowError):
             return None
         if _positive(r_quote) and _positive(r_base):

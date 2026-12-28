@@ -348,6 +348,8 @@ def run_token(
             notes = [f"Asked about this address on Ethereum: {why}.",
                      "A flag here counts. A pass here does not clear the token on its own chain."] + notes
             honeypot_metrics["asked_about"] = "ethereum"
+            if honeypot_metrics.get("is_honeypot") is not True:
+                honeypot_metrics["is_honeypot"] = None      # "false" would read as a cleared token
             honeypot_metrics["not_checked"] = [
                 f"contract (honeypot, sell tax, source) on the token's own chain — {why}"
             ]

@@ -143,8 +143,9 @@ def _market(
     counts = [(_txn_count(p, "buys"), _txn_count(p, "sells")) for p in pairs]
     counted = [(b, s) for b, s in counts if b is not None or s is not None]
     one_sided = sum(1 for b, s in counted if b is None or s is None)
-    buys = int(sum(b for b, _s in counted if b is not None))
-    sells = int(sum(s for _b, s in counted if s is not None))
+    buys_read = sum(b for b, _s in counted if b is not None)
+    sells_read = sum(s for _b, s in counted if s is not None)
+    buys, sells = int(buys_read), int(sells_read)      # whole numbers, for showing
     # market cap is token-level: take it from the deepest pool that reports one
     mcap = next(
         (m for m in (measure(p.get("marketCap")) or measure(p.get("fdv")) for p in pairs) if m),
@@ -249,9 +250,10 @@ def _market(
                 "the other was taken as nothing."
             )
         pressure = False
-        if buys or sells:
+        if buys_read or sells_read:
             notes.append(f"24h txns: {fmt_num(buys, 'd')} buys / {fmt_num(sells, 'd')} sells")
-            pressure = sells > buys * SELL_PRESSURE_RATIO
+            # compared as read: 15.9 sells against 10 buys is over the ratio, 15 is not
+            pressure = sells_read > buys_read * SELL_PRESSURE_RATIO
             if pressure:
                 flags.append("Sells heavily outpacing buys — distribution underway.")
         if one_sided and not pressure:

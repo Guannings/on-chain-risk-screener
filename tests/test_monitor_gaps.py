@@ -84,17 +84,22 @@ def reading(ts: float, liq: float, price: float = 1.0, base: float = 100.0, quot
 
 
 class Published072State(MonitorState):
-    """The windowed change as 0.7.2 computed it: against the OLDEST reading inside the window."""
+    """The rules as 0.7.2 ran them: every change measured against the OLDEST reading
+    inside the window, and against nothing else."""
 
-    def windowed_delta_pct(self, window_seconds: float) -> Optional[float]:
-        events = list(self._events)
-        if len(events) < 2 or events[-1].ts - events[0].ts < window_seconds:
-            return None
-        cur = events[-1]
-        base = next(e for e in events if e.ts >= cur.ts - window_seconds)
-        if base is cur or base.liquidity_usd <= 0:
-            return None
-        return (cur.liquidity_usd / base.liquidity_usd - 1.0) * 100.0
+    def reading_before(self, window_seconds: float) -> Optional[LiquidityEvent]:
+        return None
+
+
+def change_as_0_7_2_computed_it(events: list[LiquidityEvent], window_seconds: float) -> Optional[float]:
+    """0.7.2's `windowed_delta_pct`, written out from the published code."""
+    if len(events) < 2 or events[-1].ts - events[0].ts < window_seconds:
+        return None
+    cur = events[-1]
+    base = next(e for e in events if e.ts >= cur.ts - window_seconds)
+    if base is cur or base.liquidity_usd <= 0:
+        return None
+    return (cur.liquidity_usd / base.liquidity_usd - 1.0) * 100.0
 
 
 def decisions(state: MonitorState, tape: Iterable[LiquidityEvent]) -> list[Decision]:
@@ -234,6 +239,74 @@ def tape_of(points: list[tuple[float, float]]) -> list[LiquidityEvent]:
     return [reading(ts, liq) for ts, liq in points]
 
 
+def test_the_second_reference_is_the_one_0_7_2_computed() -> None:
+    rng = random.Random(5)
+    state, events, compared = Published072State(), [], 0
+    t, level = 0.0, 1000.0
+    for _ in range(400):
+        t += 5.0 + rng.uniform(0.05, 0.64) + (rng.choice([0.0, 0.0, 0.0, 17.0, 80.0]) if rng.random() < 0.1 else 0.0)
+        level *= 1 + rng.uniform(-0.08, 0.08)
+        ev = reading(round(t, 3), level)
+        state.add(ev)
+        events.append(ev)
+        for window in (10, 60, 300):
+            expected = change_as_0_7_2_computed_it(events, window)
+            assert state.windowed_deltas(window)[0] is None
+            got = state.windowed_deltas(window)[1]
+            assert (got is None) == (expected is None)
+            if got is not None:
+                assert got == pytest.approx(expected, abs=1e-12)
+                compared += 1
+    assert compared > 900
+
+
+def test_one_reading_that_is_too_high_does_not_set_the_rules_off() -> None:
+    """A single bad reading 30% above a level pool. Against the oldest reading inside
+    the window the next tick shows a fall of 23%; against the reading ten seconds old
+    the tick after it does. Each reference sees it on one tick. Counted together that
+    was "two ticks in a row" and an EXECUTE on a pool that had lost nothing."""
+    levels = [100_000.0, 100_000.0, 100_000.0, 130_000.0, 100_000.0, 100_000.0, 100_000.0, 100_000.0]
+    tape = [reading(5.3 * i, level) for i, level in enumerate(levels)]
+    for state in (MonitorState(), Published072State(), NewReferenceOnly()):
+        assert [d.action for d in decisions(state, tape)] == [ACTION_NONE] * len(tape)
+    # the two changes on the two ticks after the high reading: each reference shows the fall once
+    state = MonitorState()
+    seen = []
+    for ev in tape[:6]:
+        state.add(ev)
+        seen.append(state.windowed_deltas(10))
+    assert seen[4] == (pytest.approx(0.0), pytest.approx(-23.0769, abs=1e-3))
+    assert seen[5] == (pytest.approx(-23.0769, abs=1e-3), pytest.approx(0.0))
+    # at real poll timing, at any position and for a reading 30%, 50% or 100% too high
+    rng = random.Random(3)
+    for size in (1.3, 1.5, 2.0):
+        for _ in range(60):
+            t, tape = 0.0, []
+            bad = rng.randrange(4, 36)
+            for k in range(40):
+                t += 5.0 + rng.uniform(0.05, 0.64)
+                tape.append(reading(round(t, 3), 100_000.0 * (1 + rng.uniform(-0.004, 0.004)) * (size if k == bad else 1.0)))
+            assert all(d.action == ACTION_NONE for d in decisions(MonitorState(), tape)), (size, bad)
+    # a reading that is too LOW for one tick does not fire either
+    low = [reading(5.3 * i, 60_000.0 if i == 4 else 100_000.0) for i in range(9)]
+    assert all(d.action == ACTION_NONE for d in decisions(MonitorState(), low))
+
+
+def test_each_reference_keeps_its_own_count() -> None:
+    decider = Decider()
+    state = MonitorState()
+    for ev in (reading(0.0, 1000.0), reading(5.3, 1000.0), reading(10.6, 1000.0), reading(15.9, 700.0)):
+        state.add(ev)
+        decision = decider.decide(state)
+    assert decider._large_event_streak == [1, 1] and decision.action == ACTION_NONE     # the drop, seen by both
+    state.add(reading(21.2, 700.0))
+    decision = decider.decide(state)
+    # the reading at least 10 s old is still the level before the drop; the oldest inside 10 s is after it
+    assert decider._large_event_streak == [2, 0]
+    assert (decision.action, decision.kind) == (ACTION_EXECUTE, KIND_LARGE_EVENT)
+    assert decision.reason == "Large single event: ΔL_10s = -30.0% for 2 consecutive tick(s)"
+
+
 def test_the_change_over_a_window_is_the_lower_of_the_two_references() -> None:
     s = MonitorState()
     for ts, liq in ((0.0, 1000.0), (4.0, 900.0), (9.0, 1200.0), (15.0, 600.0)):
@@ -357,7 +430,7 @@ def test_on_no_tick_of_any_tape_do_the_rules_say_less_than_they_did_in_0_7_2() -
         if any(old):
             fired_old += 1
             earlier += next(i for i, s in enumerate(new) if s) < next(i for i, s in enumerate(old) if s)
-    assert (ticks, fired_old, earlier) == (31_960, 153, 9)          # the comparison had something to compare
+    assert (ticks, fired_old, earlier) == (31_960, 153, 8)          # the comparison had something to compare
 
 
 # ----------------------------- gaps: what to do about them ------------------
@@ -1648,8 +1721,13 @@ def test_exchange_figures_that_are_not_numbers_are_left_out(monkeypatch) -> None
            "change24h": {}}
     ev = src._event_from_ticker(odd)
     assert ev.mark == 2.0
-    assert (ev.index, ev.funding_per_8h_pct, ev.funding_next_pct, ev.basis_pct, ev.vol_24h_usd,
-            ev.open_interest_usd, ev.spread_bps, ev.change_24h_pct) == (None,) * 8
+    assert (ev.index, ev.basis_pct, ev.vol_24h_usd, ev.open_interest_usd, ev.spread_bps,
+            ev.change_24h_pct) == (None,) * 6
+    # The funding rate is compared with a threshold, so a rate too large to hold is a huge
+    # rate, as `cex-check` reads it and as 0.7.2 alerted on it. Not-a-number is still no rate.
+    assert ev.funding_per_8h_pct == ev.funding_next_pct == 1e15 / 2.0 * 8 * 100
+    quiet = src._event_from_ticker({**odd, "fundingRate": nan, "fundingRatePrediction": "x"})
+    assert (quiet.funding_per_8h_pct, quiet.funding_next_pct) == (None, None)
     for bad_mark in (nan, float("inf"), 10 ** 400, 0, -1, "x", None, True):
         assert src._event_from_ticker({"symbol": "PF_XRPUSD", "markPrice": bad_mark}) is None, bad_mark
     assert errors == ["poll error: missing or zero mark price"] * 8
@@ -1782,3 +1860,18 @@ def test_an_all_clear_no_channel_delivered_leaves_no_debt_in_the_gate() -> None:
     asyncio.run(silent.notice(resumed, reading(0.0, 1000.0), 1))
     assert asyncio.run(silent.offer(floor, reading(0.0, 1000.0), 0.0, 1)) is None
 
+
+def test_a_funding_rate_too_large_to_hold_still_alerts_in_cex_watch(monkeypatch) -> None:
+    src, _errors = exchange_source(monkeypatch, [{"symbol": "PF_XRPUSD", "markPrice": 1.0}])
+    for huge in ("1e999", float("inf"), 10 ** 400, True):
+        ev = src._event_from_ticker({"symbol": "PF_XRPUSD", "markPrice": 1.0, "indexPrice": 1.0, "fundingRate": huge})
+        decision = cex_decision([ev])
+        assert (decision.action, "funding_extreme" in (decision.kind or "")) == (ACTION_ALERT, True), huge
+        assert len(decision.reason) < 300
+
+
+def test_a_pool_whose_token_blocks_are_not_objects_can_still_be_watched(monkeypatch) -> None:
+    primary = {"chainId": "solana", "pairAddress": "P", "baseToken": "TOK", "quoteToken": 5, "dexId": "raydium"}
+    monkeypatch.setattr(source_mod, "fetch_dex_pairs", lambda a, c=None: (primary, [primary], None))
+    pool = source_mod._resolve_pool("X", None)
+    assert (pool.chain, pool.pair_address, pool.base_symbol, pool.quote_symbol) == ("solana", "P", None, None)

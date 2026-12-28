@@ -767,6 +767,7 @@ def _run_prep(args: argparse.Namespace) -> int:
     """
     from memecheck.common.position import (
         DEFAULT_SPOT_FEE_BPS,
+        SpotPositionTooLarge,
         compute_plan,
         format_plan,
         plan_to_dict,
@@ -812,6 +813,11 @@ def _run_prep(args: argparse.Namespace) -> int:
 
     try:
         plan = _plan()
+    except SpotPositionTooLarge as e:
+        # No plan can be made, and the token is scanned all the same: up to 0.7.2
+        # the scan always ran, and a honeypot must not go unreported because the
+        # stop was tight.
+        return _prep_scan_without_plan(args, str(e))
     except ValueError as e:
         print(f"prep: {e}", file=sys.stderr)
         return 3
@@ -955,6 +961,92 @@ def _run_prep(args: argparse.Namespace) -> int:
         print(f"  ↻ {funding_note}")
     print(format_plan(plan))
     return _combined_exit_code(scan_exit, plan, refuse=False)
+
+
+def _prep_scan_without_plan(args: argparse.Namespace, why: str) -> int:
+    """`prep` when the spot purchase asked for is larger than the account.
+
+    The scan runs and its verdict is reported; then the reason there is no plan.
+    Exit code: 2 when the scan refuses the token (honeypot, HARD PASS), 3 when it
+    found no pool or has nothing worse to say (no plan could be made), 1 when it
+    raised flags.
+    """
+    from memecheck.scanner.runner import run_token
+
+    if not args.as_json:
+        print("\n========== STEP 1/2 — Scanning token ==========")
+    scan_result, scan_exit = run_token(
+        args.address.strip(),
+        forced_chain=args.chain,
+        as_json=args.as_json,
+        buy_size_usd=None,
+        max_slippage_pct=5.0,
+        fee_bps_override=None,
+    )
+    verdict = scan_result.get("verdict") or ""
+    not_checked = list(scan_result.get("not_checked") or [])
+    is_honeypot = verdict.startswith("HONEYPOT")
+    is_hard_pass = verdict.startswith("HARD PASS")
+    no_pool = verdict.startswith("NO DATA") or scan_result.get("market_data") is False
+    blocking = is_honeypot or is_hard_pass or no_pool
+    reason = (
+        "HONEYPOT" if is_honeypot else
+        "HARD PASS" if is_hard_pass else
+        "NO DATA" if no_pool else
+        "no plan could be made"
+    )
+    if blocking:
+        code = 3 if (no_pool and not (is_honeypot or is_hard_pass)) else 2
+    else:
+        code = scan_exit if scan_exit in (1, 2) else 3
+
+    risk_usd = args.account * (args.risk / 100.0)
+    _log_journal_safely(
+        venue="dex",
+        symbol_or_addr=args.address.strip(),
+        side="long" if args.stop < args.entry else "short",
+        account_usd=args.account,
+        entry_price=args.entry,
+        stop_price=args.stop,
+        leverage=1.0,
+        position_notional_usd=0.0,
+        risk_usd=risk_usd,
+        verdict=verdict,
+        refused=True,
+        forced=False,
+        funding_per_8h_pct=None,
+        notes="no plan: the spot purchase asked for is larger than the account",
+    )
+
+    if args.as_json:
+        print(json.dumps({
+            "scan": scan_result,
+            "verdict": verdict,
+            "gate": {
+                "refused": True,
+                "reason": reason,
+                "force": args.force,
+                "no_pool": no_pool,
+                "not_checked": not_checked,
+                "no_plan": why,
+            },
+        }, indent=2, default=str))
+        return code
+
+    bar = "=" * 60
+    print()
+    print(bar)
+    print("⛔ NO PLAN")
+    if blocking:
+        what = (
+            "a HONEYPOT" if is_honeypot else
+            "HARD PASS" if is_hard_pass else
+            "no pool for this address (NO DATA)"
+        )
+        print(f"   The scan above says {what}.")
+    print(f"   {why}")
+    print(bar)
+    return code
 
 
 def _log_journal_safely(**kwargs: Any) -> None:

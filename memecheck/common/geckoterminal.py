@@ -94,7 +94,7 @@ def _gt_pool_to_ds_pair(pool: dict[str, Any], gt_chain_slug: str) -> Optional[di
     """
     try:
         return _convert_gt_pool(pool, gt_chain_slug)
-    except (AttributeError, TypeError, ValueError, KeyError):
+    except (AttributeError, TypeError, ValueError, KeyError, OverflowError):
         return None
 
 

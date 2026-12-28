@@ -1452,7 +1452,7 @@ def test_reserves_are_derived_only_from_positive_finite_figures() -> None:
     assert derive_reserves(good) == (2000.0, 10.0, 100.0)
     nan, inf = float("nan"), float("inf")
     for name in ("priceUsd", "priceNative"):
-        for odd in (nan, inf, -1.0, 0, "abc", "1e999", 10 ** 400, None, [1], True):
+        for odd in (nan, inf, -1.0, 0, "abc", "1e999", 10 ** 400, None, [1], True):      # -1.0: one price negative
             if odd is True:
                 continue            # float(True) is 1.0: a price of one, as it always was
             assert derive_reserves({**good, name: odd}) is None, (name, odd)
@@ -1462,8 +1462,14 @@ def test_reserves_are_derived_only_from_positive_finite_figures() -> None:
             pytest.approx(2000.0), pytest.approx(10.0), pytest.approx(100.0))
     for usd in (nan, inf, -5, "1e999", "abc", 0, None):
         assert derive_reserves({**good, "liquidity": {"usd": usd}}) is None, usd
-    # two negative prices have a positive quotient: each price is looked at, not only what they give
-    assert derive_reserves({**good, "priceUsd": "-0.5", "priceNative": "-0.005"}) is None
+    # Two negative prices still price the quote token at a positive figure. 0.7.2 ran its
+    # price-impact check on such an answer and flagged it, so they are let through.
+    assert derive_reserves({**good, "priceUsd": "-0.5", "priceNative": "-0.005"}) == (2000.0, 10.0, 100.0)
+    assert derive_reserves({**good, "priceUsd": "-0.5", "priceNative": "-0.005", "liquidity": {"usd": 2000.0}}) == (
+        pytest.approx(2000.0), pytest.approx(10.0), pytest.approx(100.0))
+    # one negative price gives a negative quote price: nothing to simulate on
+    assert derive_reserves({**good, "priceUsd": "-0.5"}) is None
+    assert derive_reserves({**good, "priceNative": "-0.005"}) is None
     # two positive prices whose quotient is not a number a market has
     assert derive_reserves({**good, "priceUsd": "1e300", "priceNative": "1e-300"}) is None       # overflows
     assert derive_reserves({**good, "priceUsd": "1e-300", "priceNative": "1e300"}) is None       # underflows to zero
@@ -1506,3 +1512,77 @@ def test_figures_beyond_any_market_are_printed_short() -> None:
     assert (pct(12.345), pct(None), pct(HUGE)) == ("12.3%", "n/a", "1e+300%")
     assert (fmt_num(3.14159, ".2f"), fmt_num(12, "d"), fmt_num(int(HUGE), "d")) == ("3.14", "12", "1e+300")
 
+
+# ----------------------------- the third review of 0.8.0 --------------------
+
+
+def two_chain_token(bsc_liquidity) -> tuple[dict, dict]:
+    eth = {**pair(chain="ethereum"), "pairAddress": "0xeth"}
+    bsc = {**pair(chain="bsc"), "pairAddress": "0xbsc", "liquidity": {"usd": bsc_liquidity}}
+    return eth, bsc
+
+
+@pytest.mark.parametrize("bsc_liquidity", ["1e999", float("inf"), 10 ** 400])
+def test_pools_are_put_in_order_by_the_figure_as_the_checks_read_it(monkeypatch, bsc_liquidity) -> None:
+    """The order of the pools decides which chain a token is scanned on. A liquidity of
+    1e999 put a pool first in 0.7.2; read as "no figure" it would put it last, the scan
+    would go to another chain, and a honeypot on this one would not be asked about."""
+    from memecheck.common import sources
+
+    eth, bsc = two_chain_token(bsc_liquidity)
+    assert sources._liq_of(bsc) > sources._liq_of(eth) > 0
+    monkeypatch.setattr(sources, "get_json", lambda url, timeout=15: {"pairs": [eth, bsc]})
+    primary, pairs, err = sources.fetch_dex_pairs(EVM, None)
+    assert err is None and primary["chainId"] == "bsc" and [p["chainId"] for p in pairs] == ["bsc"]
+
+
+def test_a_liquidity_of_true_orders_a_pool_as_one_dollar() -> None:
+    from memecheck.common import sources
+
+    assert sources._liq_of({"liquidity": {"usd": True}}) == 1.0
+    assert sources._liq_of({"liquidity": {"usd": False}}) == 0.0 == sources._liq_of({"liquidity": "deep"}) == sources._liq_of({})
+    assert sources._liq_of({"liquidity": {"usd": float("nan")}}) == 0.0
+
+
+@pytest.mark.parametrize("buys, sells, flagged", [(10.0, 15.9, True), (0.2, 0.5, True), (10.0, 15.0, False),
+                                                  (10, 16, True), (0.4, 0.5, False)])
+def test_transaction_counts_are_compared_as_read(buys, sells, flagged) -> None:
+    """Cut to whole numbers first, 15.9 sells against 10 buys is 15 against 10: not over
+    the ratio of 1.5. 0.7.2 compared them as they came."""
+    odd = pair(txns={"h24": {"buys": buys, "sells": sells}})
+    flags, notes, metrics = analyze_dexscreener(odd, [odd])
+    assert ("Sells heavily outpacing buys — distribution underway." in flags) is flagged
+    assert metrics["not_checked"] == [] and isinstance(metrics["buys_24h"], int)
+    assert any(note.startswith("24h txns: ") for note in notes)
+
+
+def test_a_geckoterminal_count_too_large_to_be_a_whole_number_is_no_traceback() -> None:
+    from memecheck.common import geckoterminal
+
+    good = {"id": "eth_0xpool", "attributes": {
+        "address": "0xpool", "name": "TOK / WETH", "base_token_price_usd": "0.5",
+        "base_token_price_native_currency": "0.0002", "reserve_in_usd": "90000",
+        "volume_usd": {"h24": "40000"}, "transactions": {"h24": {"buys": 50, "sells": 50}},
+        "pool_created_at": "2024-01-01T00:00:00Z", "fdv_usd": "900000", "market_cap_usd": None}}
+    assert geckoterminal._gt_pool_to_ds_pair(good, "eth") is not None
+    for huge in (float("inf"), "1e999"):
+        odd = {**good, "attributes": {**good["attributes"], "transactions": {"h24": {"buys": huge, "sells": 5}}}}
+        try:
+            converted = geckoterminal._gt_pool_to_ds_pair(odd, "eth")
+        except OverflowError:                              # what 0.7.2 and the first draft of 0.8.0 did
+            pytest.fail("a count of 1e999 ended in OverflowError")
+        assert converted is None or isinstance(converted, dict)
+
+
+def test_a_pass_on_the_assumed_chain_is_no_verdict_in_the_json(monkeypatch) -> None:
+    """For a token on a chain with no id here, honeypot.is is asked about Ethereum. A
+    program reading `is_honeypot: false` there would take the token for cleared."""
+    monkeypatch.setattr(scanner_runner, "fetch_dex_pairs", lambda a, c=None: found(pair(chain="pulsechain")))
+    monkeypatch.setattr(scanner_runner, "fetch_honeypot", lambda a, cid: honeypot_ok())
+    result, code = memecheck.run_token(EVM, as_json=True)
+    metrics = result["sources"]["honeypot"]["metrics"]
+    assert metrics["is_honeypot"] is None and metrics["asked_about"] == "ethereum" and code == 3
+    trap = honeypot_ok(honeypotResult={"isHoneypot": True, "honeypotReason": "cannot sell"})
+    monkeypatch.setattr(scanner_runner, "fetch_honeypot", lambda a, cid: trap)
+    result, code = memecheck.run_token(EVM, as_json=True)
+    assert result["sources"]["honeypot"]["metrics"]["is_honeypot"] is True and code == 2
