@@ -268,6 +268,8 @@ async def run_monitor(
                 break
     except asyncio.CancelledError:
         pass
+    finally:
+        await sender.finish()
     return stats
 
 

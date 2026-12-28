@@ -158,9 +158,10 @@ def format_sweep_table(points: list[SweepPoint], frontier: list[SweepPoint]) -> 
             key=lambda x: (x.recall if x.recall is not None else 0),
             reverse=True,
         ):
+            f1 = f"{p.f1:.2%}" if p.f1 is not None else "N/A"
             lines.append(
                 f"  crit={p.critical_ratio:.2f}  large={p.large_event_pct:+.1f}%  "
                 f"bleed60={p.slow_bleed_60s_pct:+.1f}%  →  "
-                f"P={p.precision:.2%}  R={p.recall:.2%}  F1={p.f1:.2%}"
+                f"P={p.precision:.2%}  R={p.recall:.2%}  F1={f1}"
             )
     return "\n".join(lines)

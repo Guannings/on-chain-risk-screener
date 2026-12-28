@@ -79,9 +79,9 @@ def test_the_figures_on_the_page_are_the_ones_the_comparison_prints(default_run)
     assert rows == {
         "HONEYPOT": [1187, 0, 0, 0, 0, 0, 0],
         "HARD PASS": [0, 4861, 0, 0, 0, 0, 0],
-        "RISKY": [0, 558, 5379, 0, 0, 0, 0],
+        "RISKY": [0, 559, 5378, 0, 0, 0, 0],
         "clean": [0, 0, 96, 178, 178, 69, 0],
-        "traceback": [457, 3852, 2968, 145, 60, 12, 0],
+        "traceback": [457, 3852, 2968, 147, 60, 10, 0],
     }
     flagged = sum(rows["HONEYPOT"]) + sum(rows["HARD PASS"]) + sum(rows["RISKY"])
     assert (flagged, sum(rows["RISKY"]), sum(rows["clean"]), sum(rows["traceback"])) == (11_985, 5_937, 521, 7_494)
@@ -89,14 +89,14 @@ def test_the_figures_on_the_page_are_the_ones_the_comparison_prints(default_run)
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
     changelog = " ".join((ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split())
     assert ("On its default 20,000 answers, 0.7.2 flagged 11,985 (1,187 `HONEYPOT`, 4,861 `HARD PASS`, 5,937 "
-            "`RISKY`). None of them has a lower verdict or fewer flags now; 558 of the `RISKY` ones are `HARD PASS`. "
+            "`RISKY`). None of them has a lower verdict or fewer flags now; 559 of the `RISKY` ones are `HARD PASS`. "
             "Of the 521 it called clean, 69 still are; the others are `RISKY` (96), `INCOMPLETE` (178) or `NO DATA` "
             "(178). On the remaining 7,494, 0.7.2 ended in a traceback and gave no verdict; this version gives one "
-            "for each, and for 12 of them it is the clean one") in readme
+            "for each, and for 10 of them it is the clean one") in readme
     assert "SCANS: 20000 generated answers." in out and "MONITOR RULES: 2000 tapes, 288980 ticks." in out
-    assert "an alert or more: same tick 937, earlier now 115, now only 92, neither 856, LATER NOW 0, NEVER NOW 0" in out
+    assert "an alert or more: same tick 940, earlier now 112, now only 86, neither 862, LATER NOW 0, NEVER NOW 0" in out
     assert ("On its default 2,000 tapes (288,980 ticks) the rules never say less on any tick than they did: an alert "
-            "comes on the same tick in 937 tapes, earlier in 115, and in 92 where 0.7.2 raised none.") in readme
+            "comes on the same tick in 940 tapes, earlier in 112, and in 86 where 0.7.2 raised none.") in readme
     assert "three in four of them with one or more fields replaced" in readme
     assert "python scripts/compare_with_0_7_2.py --old /tmp/v072" in readme
     assert "11,985 answers that 0.7.2 flagged" in changelog and "288,980 ticks" in changelog

@@ -1248,6 +1248,7 @@ def test_what_was_found_is_kept_when_the_rest_cannot_be_read(monkeypatch) -> Non
     result, code = scan(monkeypatch, SOL, found(pair()), rug=report)
     assert (result["verdict"], code) == ("HARD PASS", 1)
 
+    monkeypatch.setattr(analyzers, "raw_measure", number_that_breaks)
     broken = pair(liquidity={"usd": "boom"})
     flags, _notes, metrics = analyze_dexscreener(broken, [broken])
     assert flags == [] and metrics["liquidity_usd"] is None
@@ -1545,7 +1546,7 @@ def test_a_liquidity_of_true_orders_a_pool_as_one_dollar() -> None:
 
 
 @pytest.mark.parametrize("buys, sells, flagged", [(10.0, 15.9, True), (0.2, 0.5, True), (10.0, 15.0, False),
-                                                  (10, 16, True), (0.4, 0.5, False)])
+                                                  (10, 16, True), (0.4, 0.5, False), (1e301, 2e301, True)])
 def test_transaction_counts_are_compared_as_read(buys, sells, flagged) -> None:
     """Cut to whole numbers first, 15.9 sells against 10 buys is 15 against 10: not over
     the ratio of 1.5. 0.7.2 compared them as they came."""

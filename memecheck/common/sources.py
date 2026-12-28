@@ -16,7 +16,7 @@ from __future__ import annotations
 import sys
 from typing import Any, Optional
 
-from memecheck.common.format import measure, number, obj
+from memecheck.common.format import number, obj, raw_measure
 from memecheck.common.http import as_object, get_json
 
 # DexScreener chainId -> numeric EVM chain id (what honeypot.is is asked with).
@@ -56,11 +56,11 @@ def normalise_chain(name: Optional[str]) -> Optional[str]:
 def _liq_of(p: dict[str, Any]) -> float:
     """The pool's reported dollar liquidity, 0 when it reports none (or junk).
 
-    Read with `measure`, as the checks read it: the pools are put in order by
+    Read with `raw_measure` before limiting values: the pools are put in order by
     this figure, and the order decides which chain a token is scanned on. A
     figure of 1e999 or `true` has to place a pool where it placed it in 0.7.2.
     """
-    return measure(obj(p.get("liquidity")).get("usd")) or 0.0
+    return raw_measure(obj(p.get("liquidity")).get("usd")) or 0.0
 
 
 def _chain_of(p: dict[str, Any]) -> str:

@@ -33,8 +33,8 @@ def measure(x: Any) -> Optional[float]:
     Like `number`, with two differences, both so that no flag 0.7.2 raised is lost:
 
       * a value too large to hold ("1e999", an integer of hundreds of digits,
-        JSON's Infinity) is read as plus or minus 1e300, so every comparison goes
-        the way it would with the real value. Up to 0.7.2 such a value was
+        JSON's Infinity) is read as plus or minus 1e300, for direct threshold
+        comparisons. Up to 0.7.2 such a value was
         infinity and raised the flag a huge figure raises;
       * true and false are read as 1 and 0, as arithmetic read them up to 0.7.2
         (a pool whose liquidity came as `true` was flagged as thin). The analyzers
@@ -42,19 +42,26 @@ def measure(x: Any) -> Optional[float]:
 
     Not-a-number stays None.
     """
+    value = raw_measure(x)
+    return None if value is None else max(-HUGE, min(HUGE, value))
+
+
+def raw_measure(x: Any) -> Optional[float]:
+    """For ordering and arithmetic only. Limit the result with measure before output.
+
+    Two large operands can have a small ratio. Clipping both first makes
+    them equal and can hide a warning. Keep overflow distinct from every
+    finite value, as float arithmetic did in 0.7.2.
+    """
     if x is None:
         return None
-    if isinstance(x, bool):
-        return 1.0 if x else 0.0
     try:
         value = float(x)
-    except OverflowError:               # an integer of hundreds of digits: only its sign matters
-        return (HUGE if x > 0 else -HUGE) if isinstance(x, int) else None
+    except OverflowError:
+        return (math.inf if x > 0 else -math.inf) if isinstance(x, int) else None
     except (TypeError, ValueError):
         return None
-    if value != value:
-        return None
-    return max(-HUGE, min(HUGE, value))
+    return None if math.isnan(value) else value
 
 
 def booleans_as_figures(node: Any, keys: frozenset, _depth: int = 0) -> int:

@@ -327,4 +327,3 @@ def test_backtest_options_it_cannot_use(tmp_path: Path, capsys) -> None:
         assert cli._run_backtest(_args(tape=tape, critical_ratio=ratio)) == 3
         assert "--critical-ratio has to be above 0 and at most 1" in capsys.readouterr().err
     assert cli._run_backtest(_args(tape=tape, critical_ratio=1.0)) == 0
-

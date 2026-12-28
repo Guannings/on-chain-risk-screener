@@ -1271,6 +1271,14 @@ class Failing(AlertChannel):
         return DispatchResult(channel=self.name, ok=True, detail="HTTP 200")
 
 
+class ImmediateDispatcher(AlertDispatcher):
+    """For simulated time only. A whole scripted run can finish before a worker thread starts."""
+
+    async def dispatch(self, decision, event, header, only=None):
+        return [ch.send_sync(decision, event, header) for ch in self._channels
+                if only is None or ch.name in only]
+
+
 def test_a_push_that_failed_is_tried_again_and_the_other_channels_are_left_alone(tmp_path: Path) -> None:
     """0.7.2 sent on every tick, so a push that timed out was followed by another one
     five seconds later. With a repeat time of five minutes the first try must not be
@@ -1279,24 +1287,24 @@ def test_a_push_that_failed_is_tried_again_and_the_other_channels_are_left_alone
     audit = AuditLogger(tmp_path / "run.jsonl")
     tape = under_the_floor_tape()[:16]                  # under the floor from tick 11 to tick 16
     stats = asyncio.run(run_monitor(Scripted(tape), decider=Decider(), audit=audit,
-                                    alerts=AlertDispatcher([good, bad]), print_each_tick=False))
+                                    alerts=ImmediateDispatcher([good, bad]), print_each_tick=False))
     audit.close()
     assert len(good.sent) == 1                          # once, as before
     assert bad.attempts == 3 and bad.delivered == [(ACTION_EXECUTE, KIND_CRITICAL_FLOOR)]
     assert (stats.messages_sent, stats.retries, stats.executes_fired) == (1, 2, 6)
     sent = [r for r in audit_records(tmp_path / "run.jsonl") if r["kind"] == "dispatch"]
-    assert [r["tick"] for r in sent] == [11, 12, 13]    # then nothing: every channel has it
+    assert [r["tick"] for r in sent] == [11, 12, 14]    # then nothing: every channel has it
     assert [r.get("retry_for") for r in sent] == [None, ["failing"], ["failing"]]
     assert [[c["channel"] for c in r["results"]] for r in sent] == [["recording", "failing"], ["failing"], ["failing"]]
     assert [r["results"][-1]["ok"] for r in sent] == [False, False, True]
 
 
-def test_a_channel_that_never_delivers_is_tried_on_every_tick_like_before() -> None:
+def test_a_channel_that_never_delivers_backs_off_between_attempts() -> None:
     good, dead = Recording(), Failing(fail_first=10 ** 9)
     stats = asyncio.run(run_monitor(Scripted(under_the_floor_tape()[:40]), decider=Decider(),
-                                    alerts=AlertDispatcher([good, dead]), print_each_tick=False))
-    assert stats.executes_fired == 30 == dead.attempts          # one try per tick, as 0.7.2 made
-    assert len(good.sent) == 1 and (stats.messages_sent, stats.retries) == (1, 29)
+                                    alerts=ImmediateDispatcher([good, dead]), print_each_tick=False))
+    assert stats.executes_fired == 30 and dead.attempts == 5  # at +0, 5, 15, 35 and 75 s
+    assert len(good.sent) == 1 and (stats.messages_sent, stats.retries) == (1, 4)
 
 
 def test_an_alert_that_went_away_owes_nothing() -> None:
@@ -1317,7 +1325,7 @@ def test_a_channel_that_raises_has_failed_to_deliver_and_the_watch_goes_on() -> 
     good, broken = Recording(), Broken()
     stats = asyncio.run(run_monitor(Scripted(under_the_floor_tape()[:13]), decider=Decider(),
                                     alerts=AlertDispatcher([good, broken]), print_each_tick=False))
-    assert stats.ticks == 13 and len(good.sent) == 1 and (stats.messages_sent, stats.retries) == (1, 2)
+    assert stats.ticks == 13 and len(good.sent) == 1 and (stats.messages_sent, stats.retries) == (1, 1)
 
     async def one() -> list[DispatchResult]:
         return await AlertDispatcher([good, broken]).dispatch(
@@ -1725,7 +1733,7 @@ def test_exchange_figures_that_are_not_numbers_are_left_out(monkeypatch) -> None
             ev.change_24h_pct) == (None,) * 6
     # The funding rate is compared with a threshold, so a rate too large to hold is a huge
     # rate, as `cex-check` reads it and as 0.7.2 alerted on it. Not-a-number is still no rate.
-    assert ev.funding_per_8h_pct == ev.funding_next_pct == 1e15 / 2.0 * 8 * 100
+    assert ev.funding_per_8h_pct == ev.funding_next_pct == 1e15  # capped after conversion
     quiet = src._event_from_ticker({**odd, "fundingRate": nan, "fundingRatePrediction": "x"})
     assert (quiet.funding_per_8h_pct, quiet.funding_next_pct) == (None, None)
     for bad_mark in (nan, float("inf"), 10 ** 400, 0, -1, "x", None, True):
@@ -1804,7 +1812,7 @@ def test_the_summary_of_a_run_counts_the_retries(monkeypatch, tmp_path: Path, ca
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(runner_mod, "DexScreenerPollSource", UnderTheFloor)
     monkeypatch.setattr(runner_mod.AlertDispatcher, "from_env",
-                        classmethod(lambda cls, include_console=True: cls([Recording(), FailsTwice()])))
+                        classmethod(lambda cls, include_console=True: ImmediateDispatcher([Recording(), FailsTwice()])))
     assert runner_mod.run_watch_cli("0xtoken", forced_chain=None, interval=5.0, max_ticks=14, audit_dir=tmp_path) == 0
     err = capsys.readouterr().err
     assert "1 message(s) sent, 2 further tries on a channel that had failed." in err
@@ -1875,3 +1883,97 @@ def test_a_pool_whose_token_blocks_are_not_objects_can_still_be_watched(monkeypa
     monkeypatch.setattr(source_mod, "fetch_dex_pairs", lambda a, c=None: (primary, [primary], None))
     pool = source_mod._resolve_pool("X", None)
     assert (pool.chain, pool.pair_address, pool.base_symbol, pool.quote_symbol) == ("solana", "P", None, None)
+
+
+@pytest.mark.parametrize("exchange,missing", [(False, False), (False, True), (True, False)])
+def test_intermittent_readings_do_not_clear_a_gap_alert(exchange, missing) -> None:
+    channel = Recording()
+    items = []
+    failed = 0
+    for i, poll in enumerate("FFFRRFFRFFFRRRFFF"):
+        ts = 5.0 * i
+        if poll == "F":
+            failed += 1
+            items.append(gap(ts, failed, missing=missing))
+        else:
+            failed = 0
+            items.append(perp(ts) if exchange else reading(ts, 1000.0))
+    run = cex_runner.run_cex_monitor if exchange else run_monitor
+    asyncio.run(run(Scripted(items), alerts=AlertDispatcher([channel]), print_each_tick=False))
+    kind = KIND_POOL_MISSING if missing else KIND_SOURCE_GAP
+    assert [k for _, k, _ in channel.sent] == [kind, KIND_SOURCE_RESUMED, kind]
+
+
+def test_a_slow_retry_does_not_delay_the_next_poll_or_start_another_retry() -> None:
+    async def check():
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        class SlowRetry(AlertDispatcher):
+            async def dispatch(self, decision, event, header, only=None):
+                calls.append(only)
+                if only:
+                    started.set()
+                    await release.wait()
+                return [DispatchResult("test", False, "offline")]
+
+        class Polls(LiquiditySource):
+            async def stream(self):
+                for ev in under_the_floor_tape()[:12]:
+                    yield ev
+                await started.wait()
+                yield reading(80.0, 400.0)
+                release.set()
+
+        stats = await run_monitor(Polls(), decider=Decider(), alerts=SlowRetry([]), print_each_tick=False)
+        assert calls == [None, ["test"]] and stats.retries == 1
+
+    asyncio.run(asyncio.wait_for(check(), 1.0))
+
+
+def test_large_mark_does_not_mask_extreme_funding(monkeypatch) -> None:
+    from memecheck.common.cex_health import analyze_cex_perp
+
+    ticker = {"symbol": "PF_XRPUSD", "markPrice": 1e24, "fundingRate": 1e20}
+    src, _ = exchange_source(monkeypatch, [ticker])
+    event = src._event_from_ticker(ticker)
+    assert event.funding_per_8h_pct == pytest.approx(0.08)
+    assert analyze_cex_perp(ticker)[2]["funding_per_8h_pct"] == event.funding_per_8h_pct
+    assert cex_decision([event]).action == ACTION_ALERT
+
+
+def test_retries_follow_elapsed_time_and_stop_after_recovery() -> None:
+    class Timed(Failing):
+        def __init__(self):
+            super().__init__(fail_first=3)
+            self.times = []
+
+        def send_sync(self, decision, event, header):
+            self.times.append(event.ts)
+            return super().send_sync(decision, event, header)
+
+    failing = Timed()
+    healthy = Recording()
+    times = (0, 1, 4.9, 5.1, 10, 15, 15.2, 35, 35.3, 70, 299, 300)
+    events = [perp(t, funding=0.2) for t in times]
+    stats = asyncio.run(cex_runner.run_cex_monitor(
+        Scripted(events), alerts=ImmediateDispatcher([healthy, failing]), print_each_tick=False,
+    ))
+    assert failing.times == [0, 5.1, 15.2, 35.3, 300]
+    assert len(healthy.sent) == 2 and (stats.messages_sent, stats.retries) == (2, 3)
+
+
+def test_a_late_retry_cannot_reopen_a_cleared_outage_or_overwrite_a_new_one() -> None:
+    gate = AlertGate()
+    blind = Decision(ACTION_ALERT, "r", {}, KIND_SOURCE_GAP)
+    assert gate.should_send(blind, 0)
+    gate.delivered(blind, [DispatchResult("bad", False, "")], 0)
+    old = gate.take_retry(blind, 5)
+    assert old is not None
+    gate.forget(ACTION_ALERT, KIND_SOURCE_GAP)
+    gate.delivered(blind, [DispatchResult("bad", False, "")], 5, old)
+    assert not gate.owed(blind)
+    assert gate.should_send(blind, 10)
+    gate.delivered(blind, [DispatchResult("new", False, "")], 10)
+    gate.delivered(blind, [DispatchResult("bad", True, "")], 5, old)
+    assert gate.owed(blind) == ["new"]

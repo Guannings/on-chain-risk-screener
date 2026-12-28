@@ -788,4 +788,3 @@ def test_the_edges_of_the_scan_options(monkeypatch, capsys) -> None:
         assert run_main(["scan", ADDR] + extra) == 0, extra
     assert len(seen) == 4
     assert run_main(["scan", ADDR, "--fee-bps", "10000"]) == 3 and len(seen) == 4
-

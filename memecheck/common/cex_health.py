@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from memecheck.common.format import measure
+from memecheck.common.format import fmt_num, measure, raw_measure
 from memecheck.common.funding import _kraken_perp_symbol
 from memecheck.common.http import get_json
 
@@ -63,21 +63,18 @@ def fetch_cex_ticker(symbol: str) -> Optional[dict[str, Any]]:
 # ----------------------------- analyser ----------------------------------
 
 
-# No price, rate or volume is anywhere near this. A figure beyond it is held at
-# it: large enough for every comparison here to go the way it would with the real
-# value, small enough to print on one line.
-_CAP: float = 1e15
-
-
 def _f(x: Any) -> Optional[float]:
-    """A figure from the ticker, or one derived from them.
-
-    None when it is missing or not a number. A value too large to hold ("1e999")
-    is read as a huge one, so it still raises the flag a huge value raises, as it
-    did up to 0.7.2.
-    """
+    """Bound a final result for display. Never clip the operands of a ratio."""
     value = measure(x)
-    return None if value is None else max(-_CAP, min(_CAP, value))
+    return None if value is None else max(-1e15, min(1e15, value))
+
+
+def funding_pct(rate: Any, mark: Optional[float]) -> Optional[float]:
+    """Kraken reports USD per contract per hour. Both commands show percent per 8h."""
+    raw = raw_measure(rate)
+    if raw is None or mark is None or mark <= 0:
+        return None
+    return _f((raw / mark) * 8 * 100)
 
 
 def analyze_cex_perp(
@@ -93,26 +90,18 @@ def analyze_cex_perp(
     notes: list[str] = []
 
     symbol = ticker.get("symbol", "?")
-    mark = _f(ticker.get("markPrice"))
-    index = _f(ticker.get("indexPrice"))
-    last = _f(ticker.get("last"))
-    bid = _f(ticker.get("bid"))
-    ask = _f(ticker.get("ask"))
-    vol24h = _f(ticker.get("vol24h"))
-    oi = _f(ticker.get("openInterest"))
+    mark = raw_measure(ticker.get("markPrice"))
+    index = raw_measure(ticker.get("indexPrice"))
+    last = measure(ticker.get("last"))
+    bid = raw_measure(ticker.get("bid"))
+    ask = raw_measure(ticker.get("ask"))
+    vol24h = raw_measure(ticker.get("vol24h"))
+    oi = raw_measure(ticker.get("openInterest"))
     change24h = _f(ticker.get("change24h"))
     high24h = _f(ticker.get("high24h"))
     low24h = _f(ticker.get("low24h"))
-    raw_funding = _f(ticker.get("fundingRate"))            # absolute USD/contract/hour
-    raw_funding_pred = _f(ticker.get("fundingRatePrediction"))
-
-    # Kraken's fundingRate is absolute USD/contract/hour → percent per 8h.
-    funding_8h_pct: Optional[float] = None
-    funding_8h_pred_pct: Optional[float] = None
-    if raw_funding is not None and mark and mark > 0:
-        funding_8h_pct = _f((raw_funding / mark) * 8 * 100)
-    if raw_funding_pred is not None and mark and mark > 0:
-        funding_8h_pred_pct = _f((raw_funding_pred / mark) * 8 * 100)
+    funding_8h_pct = funding_pct(ticker.get("fundingRate"), mark)
+    funding_8h_pred_pct = funding_pct(ticker.get("fundingRatePrediction"), mark)
 
     vol_usd = _f(vol24h * mark) if (vol24h is not None and mark) else None
     oi_usd = _f(oi * mark) if (oi is not None and mark) else None
@@ -126,15 +115,15 @@ def analyze_cex_perp(
     metrics: dict[str, Any] = {
         "symbol": symbol,
         "side": side,
-        "mark": mark,
-        "index": index,
+        "mark": measure(mark),
+        "index": measure(index),
         "last": last,
-        "bid": bid,
-        "ask": ask,
+        "bid": measure(bid),
+        "ask": measure(ask),
         "spread_bps": spread_bps,
-        "vol_24h_contracts": vol24h,
+        "vol_24h_contracts": measure(vol24h),
         "vol_24h_usd_approx": vol_usd,
-        "open_interest_contracts": oi,
+        "open_interest_contracts": measure(oi),
         "open_interest_usd_approx": oi_usd,
         "change_24h_pct": change24h,
         "high_24h": high24h,
@@ -164,7 +153,7 @@ def analyze_cex_perp(
     notes.append(f"Symbol: {symbol}")
     if mark is not None and index is not None and last is not None:
         notes.append(
-            f"Mark ${mark:,.4f}   Index ${index:,.4f}   Last ${last:,.4f}"
+            f"Mark ${fmt_num(mark, ',.4f')}   Index ${fmt_num(index, ',.4f')}   Last ${fmt_num(last, ',.4f')}"
         )
     if vol_usd is not None or oi_usd is not None:
         notes.append(

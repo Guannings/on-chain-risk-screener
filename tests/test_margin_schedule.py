@@ -2,8 +2,8 @@
 
 Up to 0.7.2 one table, 0.4% up to $50,000, stood for every Kraken contract and was
 called Kraken's published schedule. It is not: Kraken's lowest maintenance margin
-is 0.5% and most contracts start far higher, so liquidation was shown further from
-the entry than it is. The built-in tables are now a copy of Kraken's own endpoint,
+is 0.5% and most contracts start far higher. At larger sizes the difference can
+go either way. The built-in tables are now a copy of Kraken's own endpoint,
 checked here against a saved answer from it, and the commands read the live one.
 """
 
@@ -255,6 +255,21 @@ def test_liquidation_is_nearer_than_0_7_2_showed(schedules) -> None:
     assert new.maint_margin_from_venue_schedule is True and old.maint_margin_from_venue_schedule is False
     assert new.sl_to_liq_ratio > old.sl_to_liq_ratio
     assert new.position_notional_usd == pytest.approx(10_000 * 0.01 / 0.02) == old.position_notional_usd
+
+
+def test_btc_example_uses_kraken_even_when_the_old_table_was_higher(schedules) -> None:
+    trade = dict(account_usd=100_000, risk_pct=1, entry_price=100, stop_price=99, leverage=50)
+    old = plan(**trade, maint_margin=0.01)
+    assert (old.liquidation_distance_pct, old.safety_level) == (1.0, "danger")
+    for schedule in (None, schedules["PF_XBTUSD"]):
+        current = plan(**trade, symbol="BTC", mmr_schedule=schedule)
+        assert current.position_notional_usd == 100_000
+        assert current.maint_margin == 0.005
+        assert (current.liquidation_distance_pct, current.safety_level) == (1.5, "ok")
+    for name in ("README.md", "CHANGELOG.md"):
+        text = " ".join((Path(__file__).parents[1] / name).read_text(encoding="utf-8").split())
+        assert "a $100,000 BTC position at 50× with a 1% stop triggered DANGER in 0.7.2" in text
+        assert "margin is 0.5% and the estimated liquidation distance is 1.5%" in text
 
 
 def test_a_typical_alt_is_much_nearer(schedules) -> None:

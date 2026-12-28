@@ -40,6 +40,8 @@ from memecheck.common.format import fmt_usd
 from memecheck.monitor.decision import (
     ACTION_ALERT,
     ACTION_EXECUTE,
+    KIND_POOL_MISSING,
+    KIND_SOURCE_GAP,
     NOTICE_LABELS,
     Decision,
 )
@@ -107,6 +109,14 @@ def _format_alert(decision: Decision, event: LiquidityEvent, header: str) -> str
     return "\n".join(parts)
 
 
+@dataclass
+class _Retry:
+    channels: list[str]
+    due: float
+    delay: float
+    running: bool = False
+
+
 class AlertGate:
     """Decides whether an alert goes out now or went out recently enough.
 
@@ -125,8 +135,8 @@ class AlertGate:
     repeat_seconds <= 0 sends everything.
 
     The gate also remembers which channels failed to deliver an alert (`delivered`
-    records it, `owed` reads it), so that those can be tried again on the next
-    tick without sending the alert a second time to the channels that took it.
+    records it, `owed` reads it). Only those channels get a retry. Gap alerts
+    stay open until the runner explicitly clears them after consecutive readings.
     """
 
     def __init__(self, repeat_seconds: float = 300.0, clear_after: int = 3) -> None:
@@ -135,7 +145,7 @@ class AlertGate:
         self._last_sent: dict[tuple[str, Optional[str]], float] = {}
         self._absent: dict[tuple[str, Optional[str]], int] = {}
         self._held_back: dict[tuple[str, Optional[str]], int] = {}
-        self._owed: dict[tuple[str, Optional[str]], set[str]] = {}
+        self._owed: dict[tuple[str, Optional[str]], _Retry] = {}
 
     def should_send(self, decision: Decision, now: float) -> bool:
         is_alert = decision.action in (ACTION_ALERT, ACTION_EXECUTE)
@@ -144,6 +154,10 @@ class AlertGate:
         for other in list(self._last_sent):
             if is_alert and other == key:
                 self._absent[other] = 0
+                continue
+            # Only GapEpisode knows about intervening failed polls. Three
+            # scattered readings must not clear an outage before its all-clear.
+            if other[1] in (KIND_SOURCE_GAP, KIND_POOL_MISSING):
                 continue
             self._absent[other] = self._absent.get(other, 0) + 1
             if self._absent[other] >= self._clear_after:
@@ -172,23 +186,32 @@ class AlertGate:
         self._held_back.pop(key, None)
         self._owed.pop(key, None)
 
-    def delivered(self, decision: Decision, results: Iterable["DispatchResult"]) -> None:
-        """Record what the channels did with this alert. Those that failed still owe it."""
+    def delivered(
+        self, decision: Decision, results: Iterable[DispatchResult], now: float = 0.0,
+        retry: Optional[_Retry] = None,
+    ) -> None:
+        """Schedule only failed channels, doubling the delay after each failed retry."""
         key = (decision.action, decision.kind)
-        failed = {r.channel for r in results if not r.ok}
-        if failed:
-            self._owed[key] = failed
+        if retry is not None and self._owed.get(key) is not retry:
+            return  # A late result belongs to a forgotten or superseded alert.
+        failed = sorted({r.channel for r in results if not r.ok})
+        if failed and self._repeat > 0:
+            delay = min(self._repeat, 5.0 if retry is None else 2 * retry.delay)
+            self._owed[key] = _Retry(failed, now + delay, delay)
         else:
             self._owed.pop(key, None)
 
     def owed(self, decision: Decision) -> list[str]:
-        """The channels that have not delivered this standing alert yet.
+        """Channels that have not delivered this standing alert yet."""
+        retry = self._owed.get((decision.action, decision.kind))
+        return list(retry.channels) if retry else []
 
-        Up to 0.7.2 every tick sent the alert again, so a push that timed out was
-        followed by another five seconds later. With a repeat time, a failed push
-        would otherwise be the only attempt for five minutes.
-        """
-        return sorted(self._owed.get((decision.action, decision.kind), ()))
+    def take_retry(self, decision: Decision, now: float) -> Optional[_Retry]:
+        retry = self._owed.get((decision.action, decision.kind))
+        if retry is None or retry.running or now < retry.due:
+            return None
+        retry.running = True
+        return retry
 
 
 # ----------------------------- channels ----------------------------------
@@ -360,8 +383,7 @@ class AlertSender:
     """The gate, the channels and the log in one place, for `watch` and `cex-watch`.
 
       * `offer` shows the gate a decision and sends it when it is due;
-      * a channel that failed to deliver is tried again, on its own, on every
-        later tick on which the alert still holds;
+      * failed channels are retried in the background while the alert holds;
       * `notice` sends news that is not an alarm (the all-clear) past the gate.
 
     `stats` is the run's counter object: `messages_sent` counts dispatches to all
@@ -382,36 +404,49 @@ class AlertSender:
         self._audit = audit
         self._header = header
         self.gate = AlertGate(repeat_seconds)
+        self._tasks: set[asyncio.Task[float]] = set()
+
+    async def finish(self) -> None:
+        """Finish in-flight retries before the runner reports totals and closes the log."""
+        if self._tasks:
+            await asyncio.gather(*self._tasks)
+            self._tasks.clear()
 
     async def offer(
         self, decision: Decision, event: LiquidityEvent, now: float, tick: int
     ) -> Optional[float]:
-        """Returns the seconds the dispatch took, or None when nothing went out."""
-        fire = self.gate.should_send(decision, now)     # the gate sees every decision it is shown
+        """Return time spent waiting for a full dispatch. Retries do not delay polling."""
+        for done in [task for task in self._tasks if task.done()]:
+            self._tasks.remove(done)
+            done.result()  # surface unexpected errors, including audit failures
+        fire = self.gate.should_send(decision, now)
         if self._alerts is None or decision.action not in (ACTION_ALERT, ACTION_EXECUTE):
             return None
         if fire:
-            return await self._dispatch(decision, event, tick, None, self.gate.held_back(decision))
-        owed = self.gate.owed(decision)
-        if not owed:
-            return None
-        return await self._dispatch(decision, event, tick, owed, 0)
+            return await self._dispatch(decision, event, tick, now, self.gate.held_back(decision))
+        retry = self.gate.take_retry(decision, now)
+        if retry is not None:
+            self._tasks.add(asyncio.create_task(self._dispatch(decision, event, tick, now, 0, retry)))
+            await asyncio.sleep(0)  # start the send even when replaying a tape without pauses
+        return None
 
     async def notice(self, decision: Decision, event: LiquidityEvent, tick: int) -> None:
         if self._alerts is not None:
-            await self._dispatch(decision, event, tick, None, 0, gated=False)
+            await self._dispatch(decision, event, tick, event.ts, 0, gated=False)
 
     async def _dispatch(
         self,
         decision: Decision,
         event: LiquidityEvent,
         tick: int,
-        only: Optional[list[str]],
+        now: float,
         held_back: int,
+        retry: Optional[_Retry] = None,
         gated: bool = True,
     ) -> float:
         assert self._alerts is not None
         started = time.monotonic()
+        only = retry.channels if retry else None
         results = await self._alerts.dispatch(decision, event, self._header, only=only)
         took = time.monotonic() - started
         if only is None:
@@ -419,7 +454,7 @@ class AlertSender:
         else:
             self._stats.retries += 1
         if gated:
-            self.gate.delivered(decision, results)
+            self.gate.delivered(decision, results, now, retry)
         if self._audit is not None:
             record: dict[str, Any] = {
                 "tick": tick,

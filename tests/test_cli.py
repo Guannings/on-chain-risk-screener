@@ -184,3 +184,18 @@ def test_sweep_options_it_cannot_use(capsys) -> None:
     assert run(["sweep", tape, labels, "--critical-ratios", "0.5,nan"]) == 3
     assert "grid values have to be finite numbers" in capsys.readouterr().err
 
+
+
+def test_sweep_prints_undefined_f1_when_every_alarm_misses_the_label(tmp_path: Path, capsys) -> None:
+    import json
+
+    tape, labels = tmp_path / "pool.csv", tmp_path / "labels.csv"
+    tape.write_text("timestamp,liquidity_usd,price_usd\n0,100000,1\n3600,10000,1\n")
+    labels.write_text("timestamp,event\n0,rug\n")
+    args = ["sweep", str(tape), str(labels), "--critical-ratios", "0.5",
+            "--large-event-pcts", "-20", "--slow-bleed-60s-pcts", "-10"]
+    assert run(args + ["--json"]) == 0
+    point, = json.loads(capsys.readouterr().out)["pareto_frontier"]
+    assert (point["precision"], point["recall"], point["f1"]) == (0.0, 0.0, None)
+    assert run(args) == 0
+    assert "P=0.00%  R=0.00%  F1=N/A" in capsys.readouterr().out

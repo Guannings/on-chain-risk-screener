@@ -13,14 +13,17 @@ at, that the monitor was silent at the moment it exists for, and that the
 planner's margin table was not the exchange's. The README has the same
 list in prose under "Corrections".
 
-The release was held to one rule: nothing 0.7.2 flagged or refused may be
-flagged or refused less. `scripts/compare_with_0_7_2.py` runs the code of
+For the same pools and readings, the goal for the scan, the `prep`
+gate and the monitor rules is to preserve every flag and refusal from
+0.7.2. Separate tests cover the gate. For scans and monitor rules,
+`scripts/compare_with_0_7_2.py` runs the code of
 the `v0.7.2` tag and this version on the same generated inputs. Of the
 11,985 answers that 0.7.2 flagged among its default 20,000, none has a
 lower verdict or fewer flags now, and on its 2,000 tapes (288,980 ticks)
 the monitor's rules never say less on any tick than they did.
 
 ### The "100% recall" claim is withdrawn
+
 - The four corpus tapes were joined into one file 10 days apart although
   each runs 24 to 42 days. The joined tape (3,277 rows) went back in time
   at its three joins, had 1,484 distinct timestamps, measured every pool
@@ -38,6 +41,9 @@ the monitor's rules never say less on any tick than they did.
   that goes back in time is refused, and so is a row whose figures are
   not finite numbers. The four tapes are kept as written; the builder
   now writes dollar volume into the column.
+- When every alarm misses the label, both precision and recall can be
+  zero. The `sweep` frontier now prints `F1=N/A` in that case instead
+  of crashing. The JSON result remains `null`.
 
 ### scan: a check that did not run clears nothing
 - New verdicts `NO DATA` (no pool found for the address) and `INCOMPLETE`
@@ -60,7 +66,10 @@ the monitor's rules never say less on any tick than they did.
 - Answers in unexpected shapes (text where a number belongs, a list where
   an object does) are read as "not reported" and listed as not checked.
   A figure too large to hold counts as huge and `true`/`false` as 1/0, as
-  they did, so no flag is lost; the latter is also listed as not checked.
+  they did. The latter is also listed as not checked. Pool ordering,
+  transaction comparisons, liquidity ratios, basis, spread and funding
+  use the inputs before any limits for display. Indeterminate liquidity
+  ratios and non-finite transaction counts are listed as not checked.
   What an analyzer has found is kept when the rest of an answer cannot be
   read. The scan no longer ends in a traceback, whose exit code 1 means
   "red flags".
@@ -69,8 +78,9 @@ the monitor's rules never say less on any tick than they did.
 - `--buy-size`, `--max-slippage`, `--fee-bps`, `--liq` and `--lev` are
   checked before any request; values that cannot be used exit 3.
 - `--chain` accepts short names (`eth`, `arb`, `matic`, `op`, `avax`,
-  `bnb`, `sol`). A chain the token has no pool on is an error; the scan
-  no longer falls back to adding up the pools of every chain.
+  `bnb`, `sol`). If the token has no pool on the requested chain, the
+  scan reports that and still shows any contract flags. Flags from
+  pools on other chains no longer contribute to the verdict.
 - honeypot.is answers for Ethereum, BSC and Base; on Arbitrum, Polygon,
   Optimism and Avalanche the contract check is listed as not run. For a
   chain the tool has no id for, and when no chain is known, it is asked
@@ -95,15 +105,19 @@ the monitor's rules never say less on any tick than they did.
   else: no tick, no alert, no audit record.
 - No answer, however oddly shaped, ends the stream. Prices and reserves
   that are not positive, finite numbers are not readings.
-- The change over a window is the lower of two readings: against the most
+- Each windowed rule counts consecutive ticks separately for each reference
+  and fires when either count reaches its threshold. The display shows the
+  lower of the two changes. The references are the most
   recent reading at least that old (and at most twice that old), and
-  against the oldest reading inside the window, which 0.7.2 used alone.
+  the oldest reading inside the window, which 0.7.2 used alone.
   With real poll timing the old reference by itself made the 10-second
   rule unable to fire on a drop that happens in one step.
 - An alert that stays true is sent again every 5 minutes instead of every
   tick (`--alert-repeat`). New, more severe and different alerts are sent
-  at once, and so is one that had been gone for three polls. A channel
-  that fails to deliver is tried again on each following tick.
+  at once, and so is one that had been gone for three polls. Outage
+  alerts stay open until three consecutive readings confirm recovery.
+  Failed channels retry in the background after 5, 10, 20 seconds and
+  so on while the alert holds. Each regular repeat restarts the schedule.
 - `--max-ticks` counts polls, failed ones included, so a limited run
   always ends. A watch started on an empty pool says so, and takes its
   baseline from the first reading with liquidity in it.
@@ -111,6 +125,13 @@ the monitor's rules never say less on any tick than they did.
   tell a liquidity withdrawal from a sell-off.
 
 ### plan / prep / cex-prep
+- For larger positions Kraken's default can be lower than the old table.
+  This can affect BTC, ETH and SOL above $50,000 and 14 other contracts above
+  $500,000. For example, a $100,000 BTC position at 50× with a 1% stop
+  triggered DANGER in 0.7.2. Its 1% maintenance margin put liquidation
+  at the stop. With Kraken's default schedule copied on 2026-12-28, the
+  margin is 0.5% and the estimated liquidation distance is 1.5%, so the
+  warning disappears. The planner uses Kraken's figure even when lower.
 - Kraken's default margin levels are read from Kraken (live when a symbol
   is given, otherwise a dated copy; a strict list for a symbol that is not
   in the copy). The old table started at 0.4% for every contract; Kraken's
@@ -134,7 +155,8 @@ the monitor's rules never say less on any tick than they did.
   rate it uses is the default and not a fetched one.
 - `prep` without `--leverage`, `--symbol` or `--funding` plans a spot
   purchase: swap fees, no funding, no liquidation, never larger than the
-  account. It refuses whenever no pool was found, whatever the verdict,
+  account. An oversized spot purchase still gets a scan and verdict,
+  without a plan. It refuses whenever no pool was found, whatever the verdict,
   and warns on `INCOMPLETE`.
 - A short's target at or below a price of zero is shown as not reachable.
 - Numbers the planner cannot use end in one line and exit code 3.
@@ -151,7 +173,7 @@ the monitor's rules never say less on any tick than they did.
 - Blog post corrected and marked as corrected.
 
 ### Tests and CI
-- 269 → 821 tests. No test can reach the network (a connection attempt
+- 269 → 858 tests. No test can reach the network (a connection attempt
   fails the test) or write to the home folder (the prep tests used to
   write to the real `~/.memecheck/journal.sqlite`).
 - CI also runs on Python 3.13 and 3.14. One new job builds the wheel,

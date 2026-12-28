@@ -10,7 +10,7 @@ check reads. A check that did not run raises no flag, so the scanner cannot
 call a token clean on its account; `make_verdict` turns a flag-free scan with
 anything in `not_checked` into INCOMPLETE.
 
-The payloads are untrusted JSON. Every figure is read through `measure()` and
+The payloads are untrusted JSON. Figures are parsed before use and
 every nested block through `obj()`, so a string where a number was expected,
 or a list where an object was, ends up as "not reported" and not as a crash.
 
@@ -35,7 +35,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from memecheck.common.format import booleans_as_figures, fmt_num, fmt_usd, measure, number, obj, pct
+from memecheck.common.format import booleans_as_figures, fmt_num, fmt_usd, measure, number, obj, pct, raw_measure
 from memecheck.common.sources import _liq_of  # noqa: F401 — re-exported for older imports
 from memecheck.common.verdict import (
     DEAD_VOL_LIQ_RATIO,
@@ -77,13 +77,13 @@ def unreadable(what: str, e: Exception) -> str:
 
 def _reported(pairs: list[dict[str, Any]], block: str, key: str) -> list[float]:
     """The values of pair[block][key] across the pools that report one."""
-    values = (measure(obj(p.get(block)).get(key)) for p in pairs)
+    values = (raw_measure(obj(p.get(block)).get(key)) for p in pairs)
     return [v for v in values if v is not None]
 
 
 def _txn_count(pair: dict[str, Any], side: str) -> Optional[float]:
     """The pool's 24-hour count of buys or sells, or None when it reports none."""
-    return measure(obj(obj(pair.get("txns")).get("h24")).get(side))
+    return raw_measure(obj(obj(pair.get("txns")).get("h24")).get(side))
 
 
 def _age_hours(pairs: list[dict[str, Any]]) -> Optional[float]:
@@ -134,9 +134,9 @@ def _market(
     # A figure no pool reports is unknown (None). A figure reported as zero is zero:
     # a drained pool has $0 of liquidity, which is the thinnest there is.
     liq_reported = _reported(pairs, "liquidity", "usd")
-    liq: Optional[float] = sum(liq_reported) if liq_reported else None
+    raw_liq = sum(liq_reported) if liq_reported else None
     vol_reported = _reported(pairs, "volume", "h24")
-    vol24: Optional[float] = sum(vol_reported) if vol_reported else None
+    raw_vol = sum(vol_reported) if vol_reported else None
     # Each side is summed over every pool that gives it, as it always was. A pool
     # that gives its sells and no readable buys therefore adds to the sells only:
     # the count that cannot be read is not assumed to balance the one that can.
@@ -145,12 +145,23 @@ def _market(
     one_sided = sum(1 for b, s in counted if b is None or s is None)
     buys_read = sum(b for b, _s in counted if b is not None)
     sells_read = sum(s for _b, s in counted if s is not None)
-    buys, sells = int(buys_read), int(sells_read)      # whole numbers, for showing
+    # Compare the sums as read. Limit only the whole counts shown in the report.
+    buys, sells = int(measure(buys_read) or 0), int(measure(sells_read) or 0)
+    if number(buys_read) is None or number(sells_read) is None:
+        not_checked.append("buy/sell balance (non-finite transaction count)")
     # market cap is token-level: take it from the deepest pool that reports one
-    mcap = next(
-        (m for m in (measure(p.get("marketCap")) or measure(p.get("fdv")) for p in pairs) if m),
+    raw_cap = next(
+        (m for m in (raw_measure(p.get("marketCap")) or raw_measure(p.get("fdv")) for p in pairs) if m),
         None,
     )
+    # Compute ratios before limiting individual figures for display and JSON.
+    liq, vol24, mcap = measure(raw_liq), measure(raw_vol), measure(raw_cap)
+    liq_mc = measure(raw_liq / raw_cap) if raw_liq and raw_cap and raw_cap > 0 else None
+    vol_liq = measure(raw_vol / raw_liq) if raw_liq and raw_vol is not None else None
+    if liq and mcap and mcap > 0 and liq_mc is None:
+        not_checked.append("liquidity against market cap (indeterminate ratio)")
+    if liq and vol24 is not None and vol_liq is None:
+        not_checked.append("trading volume against liquidity (indeterminate ratio)")
     # true age = earliest pool creation across all pools
     age_hours = _age_hours(pairs)
 
@@ -167,8 +178,8 @@ def _market(
         "buys_24h": buys,
         "sells_24h": sells,
         "age_hours": age_hours,
-        "liq_mc_ratio": (liq / mcap) if (liq and mcap and mcap > 0) else None,
-        "vol_liq_ratio": (vol24 / liq) if (liq and vol24 is not None) else None,
+        "liq_mc_ratio": liq_mc,
+        "vol_liq_ratio": vol_liq,
     })
 
     notes.append(

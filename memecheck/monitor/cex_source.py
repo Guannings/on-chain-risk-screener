@@ -21,8 +21,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Optional, Union
 
-from memecheck.common.cex_health import fetch_cex_ticker
-from memecheck.common.cex_health import _f as _rate
+from memecheck.common.cex_health import fetch_cex_ticker, funding_pct
 from memecheck.common.format import number
 from memecheck.monitor.source import SourceGap
 
@@ -112,14 +111,8 @@ class CexPerpPollSource:
             self._fail("missing or zero mark price")
             return None
 
-        # The funding rate is compared with a threshold, so it is read as `cex-check`
-        # reads it: a rate too large to hold is a huge rate, and still alerts.
-        raw_fund = _rate(t.get("fundingRate"))
-        raw_fund_pred = _rate(t.get("fundingRatePrediction"))
-        funding_8h_pct = (raw_fund / mark) * 8 * 100 if raw_fund is not None else None
-        funding_next_pct = (
-            (raw_fund_pred / mark) * 8 * 100 if raw_fund_pred is not None else None
-        )
+        funding_8h_pct = funding_pct(t.get("fundingRate"), mark)
+        funding_next_pct = funding_pct(t.get("fundingRatePrediction"), mark)
 
         basis_pct = (
             ((mark - index) / index * 100) if (index is not None and index > 0) else None

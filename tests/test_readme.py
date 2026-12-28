@@ -274,11 +274,12 @@ def test_the_watch_rules_table_is_the_decision_config() -> None:
     assert notice(9.0) and not notice(8.9) and "from `--interval 9`" in flat(text)
     assert "An alert that has been gone for three polls is forgotten" in flat(text)
     assert "a reading more than `2W` old is not used" in flat(text)
-    assert "is the lower of two readings of it" in flat(text)
+    assert "shows the lower of two changes" in flat(text)
+    assert "Each rule counts consecutive ticks separately for each reference and fires when either count reaches its threshold" in flat(text)
     assert "the oldest reading inside the last `W` seconds, the only one 0.7.2 used" in flat(text)
     assert RESUME_AFTER == 3 and "The all-clear goes out once three readings have arrived in a row" in flat(text)
     assert "takes its baseline `L_0` from the first reading that has liquidity in it" in flat(text)
-    assert "A channel that fails to deliver is tried again on every following tick" in flat(text)
+    assert "A channel that fails to deliver gets a background retry on the first poll at least 5 seconds" in flat(text)
     # 75% off the price halves the quote side of a constant-product pool: sqrt(0.25) = 0.5
     assert 0.25 ** 0.5 == 0.5 and "a 75% sell-off halves it" in flat(text)
 
@@ -762,5 +763,5 @@ def test_what_the_page_says_about_calc_and_the_senders() -> None:
     assert "is not above $mm$ (from 200x at the default)" in text
     assert "`calc` says that instead of printing a price" in text
     assert inspect.signature(alert._post).parameters["timeout"].default == 10
-    assert "each gives up after 10 seconds" in flat(section("How the alert dispatcher fans out"))
+    assert "POST uses a 10-second timeout" in flat(section("How the alert dispatcher fans out"))
     assert "Raydium decoder" not in README and "live-verified" not in README

@@ -220,7 +220,9 @@ many checks are open. Not a trading bot.
 Without `--leverage`, `--symbol` or `--funding` the plan is for a plain
 spot purchase: the DEX's usual swap fee paid on the way in and on the
 way out, no funding, no liquidation, and never a position larger than
-the account. With any of the three it is a leveraged plan, as `plan` makes.
+the account. If the purchase exceeds the account, `prep` still scans
+the token and prints the verdict without a plan. With any of the three
+options it makes a leveraged plan, as `plan` does.
 
 ## What `scan` checks
 
@@ -261,15 +263,16 @@ deployments of the same address.
 
 ### When an answer is not what it should be
 
-The sources are other people's services. 0.8.0 was held to one rule:
-nothing 0.7.2 flagged or refused may be flagged or refused less,
-whatever the answer looks like. So:
+The sources are other people's services. For the same pools, the scan
+aims to preserve every flag and refusal from 0.7.2.
 
 - text where a number belongs, a list where an object belongs, a field
   that is missing: "not reported". No flag is raised on it, and the
   check is listed under `NOT CHECKED`;
 - a figure too large to hold (`1e999`) is read as a huge figure and
-  raises the flag a huge figure raises;
+  raises the flag a huge figure raises. The scan sorts pools and computes
+  ratios before limiting the numbers for display. If both sides overflow,
+  the ratio is listed under `NOT CHECKED`;
 - `true` or `false` where a figure belongs is read as 1 or 0, as
   arithmetic always read it, and is also listed under `NOT CHECKED`;
 - a yes/no field holding anything but a plain no (false, null, 0,
@@ -549,13 +552,14 @@ the pool by selling.
 
 How to read them:
 
-- **The change over a window of `W` seconds** is the lower of two
-  readings of it. One is measured from the most recent reading taken at
+- **The change over a window of `W` seconds** shows the lower of two changes.
+  Each rule counts consecutive ticks separately for each reference and
+  fires when either count reaches its threshold. One change uses the
+  most recent reading taken at
   least `W` seconds before the latest one (a reading more than `2W` old
   is not used: a reading from an hour ago says nothing about the last
   ten seconds). The other is measured from the oldest reading inside the
-  last `W` seconds, the only one 0.7.2 used; it is kept so that a rule's
-  condition holds whenever it held then.
+  last `W` seconds, the only one 0.7.2 used; the two counts never mix.
 - **The 10-second rule needs a polling interval well under 10
   seconds.** It fires when a drop is seen on two ticks in a row, and the
   second tick sees a one-step drop only if it comes within 10 seconds of
@@ -566,8 +570,8 @@ How to read them:
   reading at all: every such poll is written to the audit log, and
   three in a row raise the "no reading" alert, because a monitor that
   cannot see the pool must say so. The all-clear goes out once three
-  readings have arrived in a row, so a source that answers once between
-  failures stays one standing alert.
+  readings have arrived in a row. One or two readings between failures
+  leave the same outage open, even over several cycles.
 - **A watch started on an empty pool** says so, and takes its baseline
   `L_0` from the first reading that has liquidity in it. One more
   message says when that happens.
@@ -577,8 +581,11 @@ How to read them:
   `0` for every tick). An alert that has been gone for three polls is
   forgotten, so if it comes back it is new and goes out at once. The
   tick rows on the console show every one. A channel that fails to
-  deliver is tried again on every following tick on which the alert
-  still holds; the channels that did deliver are not sent it twice.
+  deliver gets a background retry on the first poll at least 5 seconds
+  later if the alert still holds. Each further failure doubles the wait
+  (10, 20, 40 seconds and so on) until the next regular repeat, which
+  sends to all channels and restarts the schedule. Successful channels
+  get no retries.
 - **A fall in this "liquidity" has two possible causes**: someone
   withdrew liquidity, or the price fell. In a constant-product pool the
   quote side shrinks with the square root of the price, so a 75%
@@ -821,6 +828,14 @@ ETH and SOL had it. XRP started at 1%, and 123 of its 195 perpetuals
 started at 2.5% or more. The strict fallback is a list 55 contracts
 shared; 194 of the 195 started at or below its 5%.
 
+For larger positions Kraken's default can be lower than the old table.
+This can affect BTC, ETH and SOL above $50,000 and 14 other contracts above
+$500,000. For example, a $100,000 BTC position at 50× with a 1% stop
+triggered DANGER in 0.7.2. Its 1% maintenance margin put liquidation
+at the stop. With Kraken's default schedule copied on 2026-12-28, the
+margin is 0.5% and the estimated liquidation distance is 1.5%, so the
+warning disappears. The planner uses Kraken's figure even when lower.
+
 **The default levels are not the only ones Kraken publishes.** The same
 answer carries named schedules (`europa`, `europa_crypto`, `dlt`,
 `dlt_onboarding`; 136 to 140 of the 195 contracts carry each). None of
@@ -1039,11 +1054,11 @@ ntfy         iff MEMECHECK_NTFY_TOPIC
 When `dispatch(decision, event, header)` is called, it submits each
 channel's `send_sync` to the asyncio executor pool and awaits them all
 together, so a slow Telegram API call doesn't hold up the Discord
-webhook. The watch loop does wait for the sends before its next poll;
-each gives up after 10 seconds. Every dispatch result (channel, ok,
-detail) goes into the audit log so you can grep for failures later, and
-a channel that failed is tried again on the next tick on which the
-alert still holds.
+webhook. The watch waits for initial sends and regular repeats. Each
+POST uses a 10-second timeout. Retries run in the background so a slow
+retry does not delay the next poll. The log records the result of each
+send and the tick it belongs to. On shutdown the watch waits for
+outstanding retries before closing the log.
 
 ### How the journal stores entries
 
@@ -1616,7 +1631,9 @@ check off. A clean verdict now needs every check to have run, and
 `NOT CHECKED` lists the ones that did not. `cex-check` had the same gap
 (a ticker with nothing but a price read as clean) and the same fix.
 
-**Chains.** `--chain` with a short name such as `arb`, or with a chain
+**Chains.** Naming a chain now selects only its pools. Flags caused
+solely by pools on another chain disappear. In 0.7.2, `--chain` with
+a short name such as `arb`, or with a chain
 the token is not on, fell back to adding up the token's pools on every
 chain: `scan 0x6982…1933 --chain base` (PEPE, which has no pool on Base)
 reported its Ethereum and PulseChain pools together as the answer. This
@@ -1677,11 +1694,15 @@ posted is under the maintenance margin and the position cannot be held
 at all, which is what it says now. A tape row of `nan` went through the
 rules as if nothing had happened; it is refused.
 
-**What the correction was held to.** Nothing 0.7.2 flagged or refused
-may be flagged or refused less. `scripts/compare_with_0_7_2.py` checks
-that against the code of the `v0.7.2` tag, on inputs it generates from
-a seed: answers from the three sources, three in four of them with one
-or more fields replaced by something that does not belong there, and
+**What the correction was held to.** The scan, the `prep` gate and
+the monitor rules aim to preserve every flag and refusal from 0.7.2
+on the same pools and readings. The liquidation planner uses the
+exchange's default schedule for Kraken, as described above.
+
+`scripts/compare_with_0_7_2.py` compares the scanner and monitor rules
+with the `v0.7.2` tag. Separate tests cover the `prep` gate. The script
+uses a fixed seed to generate answers from the three sources, three in
+four of them with one or more fields replaced by unexpected values, and
 liquidity tapes at real poll timing.
 
 ```bash
@@ -1691,17 +1712,16 @@ python scripts/compare_with_0_7_2.py --old /tmp/v072
 
 On its default 20,000 answers, 0.7.2 flagged 11,985 (1,187 `HONEYPOT`,
 4,861 `HARD PASS`, 5,937 `RISKY`). None of them has a lower verdict or
-fewer flags now; 558 of the `RISKY` ones are `HARD PASS`. Of the 521 it
+fewer flags now; 559 of the `RISKY` ones are `HARD PASS`. Of the 521 it
 called clean, 69 still are; the others are `RISKY` (96), `INCOMPLETE`
 (178) or `NO DATA` (178). On the remaining 7,494, 0.7.2 ended in a
 traceback and gave no verdict; this version gives one for each, and for
-12 of them it is the clean one (the field at fault is one no check
+10 of them it is the clean one (the field at fault is one no check
 reads, or belongs to one pool of several). On its default 2,000 tapes
 (288,980 ticks) the rules never say less on any tick than they did: an
-alert comes on the same tick in 937 tapes, earlier in 115, and in 92
+alert comes on the same tick in 940 tapes, earlier in 112, and in 86
 where 0.7.2 raised none. The comparison gives both versions the same
-pools on a chain both can read; what happens with a wrong `--chain` is
-a deliberate difference and is described above.
+pools on a chain both can read. It does not test chain selection.
 
 ## Built with AI assistance
 
