@@ -69,10 +69,18 @@ def test_run_token_no_data(monkeypatch) -> None:
     monkeypatch.setattr(
         scanner_runner, "fetch_dex_pairs", lambda a, c=None: (None, [], "No DEX pairs found")
     )
-    # Even with no DexScreener data, the EVM branch still calls honeypot.is.
-    monkeypatch.setattr(scanner_runner, "fetch_honeypot", lambda a, cid: {"_error": "n/a"})
+    # Even with no DexScreener data, the EVM branch still calls honeypot.is. With no
+    # pool and no --chain the chain is unknown, and the question goes to Ethereum, as
+    # it always did: a trap found there counts, a pass there clears nothing.
+    asked = []
+    monkeypatch.setattr(scanner_runner, "fetch_honeypot", lambda a, cid: asked.append(cid) or {"_error": "n/a"})
 
     result, code = memecheck.run_token(EVM_ADDR, as_json=True)
     assert "error" in result["sources"]["dexscreener"]
-    # No flags raised -> exit 0 (data was unavailable, not bad).
-    assert code == 0
+    # Up to 0.7.2 this asserted exit 0 ("data was unavailable, not bad"), and the
+    # verdict read "No automatic red flags". Nothing was looked at, so nothing was
+    # cleared: the verdict says NO DATA and the exit code is the documented 3.
+    assert result["verdict"].startswith("NO DATA")
+    assert result["complete"] is False and result["not_checked"]
+    assert code == 3
+    assert asked == [1] and result["sources"]["honeypot"]["chain_assumed"] is True

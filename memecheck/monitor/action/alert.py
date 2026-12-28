@@ -29,6 +29,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,6 +40,7 @@ from memecheck.common.format import fmt_usd
 from memecheck.monitor.decision import (
     ACTION_ALERT,
     ACTION_EXECUTE,
+    NOTICE_LABELS,
     Decision,
 )
 from memecheck.monitor.source import LiquidityEvent
@@ -65,16 +67,25 @@ def _post(url: str, body: bytes, headers: dict[str, str], timeout: int = 10) -> 
         return False, f"{type(e).__name__}: {e}"
 
 
+def label_of(decision: Decision) -> str:
+    """ALERT or EXECUTE for an alarm; the notice's own label for news (the all-clear)."""
+    return NOTICE_LABELS.get(decision.kind or "", decision.action)
+
+
 def _format_alert(decision: Decision, event: LiquidityEvent, header: str) -> str:
     parts = [
-        f"[{decision.action}] {header}",
+        f"[{label_of(decision)}] {header}",
     ]
     if decision.reason:
         parts.append(decision.reason)
-    parts.append(
-        f"liq={fmt_usd(event.liquidity_usd)}  px=${event.price_usd:.8g}"
-    )
     m = decision.metrics
+    stale = "  (last reading)" if m.get("stale") else ""
+    if m.get("stale") and m.get("seconds_since_last_reading") is None:
+        parts.append("no reading yet")           # nothing was ever read: there are no figures to show
+    elif "seconds_blind" not in m:
+        parts.append(
+            f"liq={fmt_usd(event.liquidity_usd)}  px=${event.price_usd:.8g}{stale}"
+        )
     deltas = []
     if m.get("delta_vs_baseline_pct") is not None:
         deltas.append(f"vs L0 {m['delta_vs_baseline_pct']:+.2f}%")
@@ -86,7 +97,98 @@ def _format_alert(decision: Decision, event: LiquidityEvent, header: str) -> str
         deltas.append(f"5m {m['delta_300s_pct']:+.2f}%")
     if deltas:
         parts.append("  ".join(deltas))
+    # Which of the two it is: liquidity taken out (the invariant falls) or a
+    # sell-off (the invariant holds and the price falls).
+    if m.get("invariant_vs_baseline_pct") is not None and m.get("price_vs_baseline_pct") is not None:
+        parts.append(
+            f"since start: pool invariant {m['invariant_vs_baseline_pct']:+.1f}%  "
+            f"price {m['price_vs_baseline_pct']:+.1f}%"
+        )
     return "\n".join(parts)
+
+
+class AlertGate:
+    """Decides whether an alert goes out now or went out recently enough.
+
+    Feed it EVERY decision, the ones that are no alert included. An alert is
+    identified by its (action, kind) pair:
+
+      * the first time a pair is seen, it is sent;
+      * while it keeps coming it is sent again every `repeat_seconds`, not on
+        every tick (up to 0.7.2 it was every tick: one message per 5 seconds
+        for as long as a pool stayed under its floor);
+      * once `clear_after` decisions in a row have gone by without it, it is
+        forgotten, so the next time it comes it is a new alert and is sent at
+        once. A second drop a minute after the first is a second event; a rule
+        that flickers on alternate ticks is still the same standing alert.
+
+    repeat_seconds <= 0 sends everything.
+
+    The gate also remembers which channels failed to deliver an alert (`delivered`
+    records it, `owed` reads it), so that those can be tried again on the next
+    tick without sending the alert a second time to the channels that took it.
+    """
+
+    def __init__(self, repeat_seconds: float = 300.0, clear_after: int = 3) -> None:
+        self._repeat = repeat_seconds
+        self._clear_after = clear_after
+        self._last_sent: dict[tuple[str, Optional[str]], float] = {}
+        self._absent: dict[tuple[str, Optional[str]], int] = {}
+        self._held_back: dict[tuple[str, Optional[str]], int] = {}
+        self._owed: dict[tuple[str, Optional[str]], set[str]] = {}
+
+    def should_send(self, decision: Decision, now: float) -> bool:
+        is_alert = decision.action in (ACTION_ALERT, ACTION_EXECUTE)
+        key = (decision.action, decision.kind)
+        # every remembered alert that this decision is not has been absent once more
+        for other in list(self._last_sent):
+            if is_alert and other == key:
+                self._absent[other] = 0
+                continue
+            self._absent[other] = self._absent.get(other, 0) + 1
+            if self._absent[other] >= self._clear_after:
+                self.forget(*other)
+        if not is_alert:
+            return False
+        if self._repeat <= 0:
+            return True
+        last = self._last_sent.get(key)
+        if last is not None and now - last < self._repeat:
+            self._held_back[key] = self._held_back.get(key, 0) + 1
+            return False
+        self._last_sent[key] = now
+        self._absent[key] = 0
+        return True
+
+    def held_back(self, decision: Decision) -> int:
+        """How many ticks of this alert were not sent since it last went out. Resets the count."""
+        return self._held_back.pop((decision.action, decision.kind), 0)
+
+    def forget(self, action: str, kind: Optional[str]) -> None:
+        """Drop an alert, so that the next time it comes it is new and is sent at once."""
+        key = (action, kind)
+        self._last_sent.pop(key, None)
+        self._absent.pop(key, None)
+        self._held_back.pop(key, None)
+        self._owed.pop(key, None)
+
+    def delivered(self, decision: Decision, results: Iterable["DispatchResult"]) -> None:
+        """Record what the channels did with this alert. Those that failed still owe it."""
+        key = (decision.action, decision.kind)
+        failed = {r.channel for r in results if not r.ok}
+        if failed:
+            self._owed[key] = failed
+        else:
+            self._owed.pop(key, None)
+
+    def owed(self, decision: Decision) -> list[str]:
+        """The channels that have not delivered this standing alert yet.
+
+        Up to 0.7.2 every tick sent the alert again, so a push that timed out was
+        followed by another five seconds later. With a repeat time, a failed push
+        would otherwise be the only attempt for five minutes.
+        """
+        return sorted(self._owed.get((decision.action, decision.kind), ()))
 
 
 # ----------------------------- channels ----------------------------------
@@ -176,11 +278,16 @@ class NtfyAlertChannel(AlertChannel):
         url = f"{self._server}/{urllib.parse.quote(self._topic, safe='')}"
         body = _format_alert(decision, event, header).encode("utf-8")
         priority = "5" if decision.action == ACTION_EXECUTE else "3"
+        label = label_of(decision)
+        if decision.action == ACTION_EXECUTE:
+            tags = "rotating_light"
+        else:
+            tags = "warning" if label == decision.action else "white_check_mark"
         headers = {
             "Content-Type": "text/plain; charset=utf-8",
-            "Title": f"memecheck {decision.action}",
+            "Title": f"memecheck {label}",
             "Priority": priority,
-            "Tags": "rotating_light" if decision.action == ACTION_EXECUTE else "warning",
+            "Tags": tags,
         }
         ok, detail = _post(url, body, headers)
         return DispatchResult(channel=self.name, ok=ok, detail=detail)
@@ -219,14 +326,112 @@ class AlertDispatcher:
         decision: Decision,
         event: LiquidityEvent,
         header: str,
+        only: Optional[Iterable[str]] = None,
     ) -> list[DispatchResult]:
-        """Send the alert to every channel, in parallel. Returns per-channel results."""
+        """Send the alert to every channel, in parallel. Returns per-channel results.
+
+        `only` names the channels to send to (the ones a retry is for). A channel
+        that raises instead of returning a result has failed to deliver; it does
+        not end the watch.
+        """
         if decision.action not in (ACTION_ALERT, ACTION_EXECUTE):
             return []
+        wanted = None if only is None else set(only)
+        channels = [ch for ch in self._channels if wanted is None or ch.name in wanted]
         loop = asyncio.get_running_loop()
         tasks = [
             loop.run_in_executor(None, ch.send_sync, decision, event, header)
-            for ch in self._channels
+            for ch in channels
         ]
-        results = await asyncio.gather(*tasks, return_exceptions=False)
-        return list(results)
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        results: list[DispatchResult] = []
+        for ch, outcome in zip(channels, outcomes):
+            if isinstance(outcome, DispatchResult):
+                results.append(outcome)
+            elif isinstance(outcome, Exception):
+                results.append(DispatchResult(
+                    channel=ch.name, ok=False, detail=f"{type(outcome).__name__}: {outcome}"))
+            else:
+                raise outcome           # KeyboardInterrupt and the like are not ours to swallow
+        return results
+
+
+class AlertSender:
+    """The gate, the channels and the log in one place, for `watch` and `cex-watch`.
+
+      * `offer` shows the gate a decision and sends it when it is due;
+      * a channel that failed to deliver is tried again, on its own, on every
+        later tick on which the alert still holds;
+      * `notice` sends news that is not an alarm (the all-clear) past the gate.
+
+    `stats` is the run's counter object: `messages_sent` counts dispatches to all
+    channels, `retries` the ones that went only to channels that had failed.
+    """
+
+    def __init__(
+        self,
+        alerts: Optional[AlertDispatcher],
+        *,
+        stats: Any,
+        audit: Any = None,
+        header: str = "",
+        repeat_seconds: float = 300.0,
+    ) -> None:
+        self._alerts = alerts
+        self._stats = stats
+        self._audit = audit
+        self._header = header
+        self.gate = AlertGate(repeat_seconds)
+
+    async def offer(
+        self, decision: Decision, event: LiquidityEvent, now: float, tick: int
+    ) -> Optional[float]:
+        """Returns the seconds the dispatch took, or None when nothing went out."""
+        fire = self.gate.should_send(decision, now)     # the gate sees every decision it is shown
+        if self._alerts is None or decision.action not in (ACTION_ALERT, ACTION_EXECUTE):
+            return None
+        if fire:
+            return await self._dispatch(decision, event, tick, None, self.gate.held_back(decision))
+        owed = self.gate.owed(decision)
+        if not owed:
+            return None
+        return await self._dispatch(decision, event, tick, owed, 0)
+
+    async def notice(self, decision: Decision, event: LiquidityEvent, tick: int) -> None:
+        if self._alerts is not None:
+            await self._dispatch(decision, event, tick, None, 0, gated=False)
+
+    async def _dispatch(
+        self,
+        decision: Decision,
+        event: LiquidityEvent,
+        tick: int,
+        only: Optional[list[str]],
+        held_back: int,
+        gated: bool = True,
+    ) -> float:
+        assert self._alerts is not None
+        started = time.monotonic()
+        results = await self._alerts.dispatch(decision, event, self._header, only=only)
+        took = time.monotonic() - started
+        if only is None:
+            self._stats.messages_sent += 1
+        else:
+            self._stats.retries += 1
+        if gated:
+            self.gate.delivered(decision, results)
+        if self._audit is not None:
+            record: dict[str, Any] = {
+                "tick": tick,
+                "action": decision.action,
+                "rule": decision.kind,     # not "kind": that key is the record's own type
+                "not_sent_since_last": held_back,
+                "results": [
+                    {"channel": r.channel, "ok": r.ok, "detail": r.detail}
+                    for r in results
+                ],
+            }
+            if only is not None:
+                record["retry_for"] = list(only)
+            self._audit.write("dispatch", record)
+        return took

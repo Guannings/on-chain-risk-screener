@@ -2,7 +2,7 @@
 
 Two lifecycles share the same analyzers and verdict layer:
   * scanner: synchronous, one-shot, stdlib-only — call `memecheck scan <addr>`
-  * monitor: asynchronous, long-running, websocket-based (Phase 1+)
+  * monitor: asynchronous, long-running, REST polling — `memecheck watch <addr>`
 
 The names at the top level of this package re-export the public API so the
 existing test suite (which imports `import memecheck` and accesses symbols

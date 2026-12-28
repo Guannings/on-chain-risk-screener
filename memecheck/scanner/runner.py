@@ -7,14 +7,18 @@ buy size. Same behavior as the legacy memecheck.py — module split only.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import math
+from typing import Any, Callable, Optional
 
 from memecheck.common.analyzers import (
     analyze_dexscreener,
     analyze_honeypot,
     analyze_rugcheck,
+    dexscreener_not_run,
+    honeypot_not_run,
+    unreadable,
 )
-from memecheck.common.format import fmt_usd, is_solana_address, pct
+from memecheck.common.format import fmt_usd, is_solana_address, number, obj, pct
 from memecheck.common.liquidity_math import (
     derive_reserves,
     fee_bps_for_dex,
@@ -26,10 +30,12 @@ from memecheck.common.sources import (
     fetch_dex_pairs,
     fetch_honeypot,
     fetch_rugcheck,
+    normalise_chain,
 )
 from memecheck.common.verdict import (
     EXIT_SLIPPAGE_FLAG_PCT,
     EXIT_SLIPPAGE_SEVERE_PCT,
+    THIN_LIQ_USD,
     exit_code_for,
     make_verdict,
 )
@@ -41,7 +47,11 @@ def _analyze_exit_liquidity(
     max_slippage_pct: float,
     fee_bps_override: Optional[int],
 ) -> tuple[list[str], list[str], dict[str, Any]]:
-    """Simulate a buy_size_usd buy on the primary pool and report slippage."""
+    """Simulate a buy_size_usd buy on the primary pool and report slippage.
+
+    Whatever was established before something could not be read is kept: a price
+    impact already flagged is not lost to a quote that came back in an odd shape.
+    """
     flags: list[str] = []
     notes: list[str] = []
     metrics: dict[str, Any] = {
@@ -49,13 +59,28 @@ def _analyze_exit_liquidity(
         "max_slippage_pct": max_slippage_pct,
         "supported": False,
     }
+    try:
+        _exit_liquidity(primary, buy_size_usd, max_slippage_pct, fee_bps_override, flags, notes, metrics)
+    except Exception as e:  # noqa: BLE001
+        metrics["not_checked"] = [unreadable("the exit-liquidity simulation", e)]
+    return flags, notes, metrics
 
+
+def _exit_liquidity(
+    primary: dict[str, Any],
+    buy_size_usd: float,
+    max_slippage_pct: float,
+    fee_bps_override: Optional[int],
+    flags: list[str],
+    notes: list[str],
+    metrics: dict[str, Any],
+) -> None:
     derived = derive_reserves(primary)
     if derived is None:
         notes.append(
             "Exit simulator: pool reserves not available from DexScreener — skipping."
         )
-        return flags, notes, metrics
+        return
 
     base_r, quote_r, qp_usd = derived
     fee_bps = fee_bps_override if fee_bps_override is not None else fee_bps_for_dex(
@@ -63,6 +88,15 @@ def _analyze_exit_liquidity(
     )
 
     sim = round_trip_slippage(buy_size_usd, base_r, quote_r, qp_usd, fee_bps)
+    if sim.get("price_impact_pct") is None or not math.isfinite(sim["price_impact_pct"]):
+        # Reserves, price or fee that give no figure (a negative reserve, a fee of
+        # 100% or more): the simulation did not run, and saying nothing would read
+        # as "no impact".
+        notes.append(
+            "Exit simulator: the pool's figures gave no price impact (reserves, price or "
+            "fee out of range) — skipping."
+        )
+        return
     safe = max_safe_buy_usd(max_slippage_pct, base_r, quote_r, qp_usd, fee_bps)
 
     metrics["supported"] = True
@@ -101,7 +135,7 @@ def _analyze_exit_liquidity(
         f"  To stay under {max_slippage_pct:.1f}% PRICE IMPACT, buy ≤ {fmt_usd(safe)}."
     )
 
-    impact = sim["price_impact_pct"] or 0
+    impact = sim["price_impact_pct"]
     if impact >= EXIT_SLIPPAGE_SEVERE_PCT:
         flags.append(
             f"Buying {fmt_usd(buy_size_usd)} here moves the price {impact:.0f}% above "
@@ -114,17 +148,22 @@ def _analyze_exit_liquidity(
         )
 
     # Realistic multi-pool estimate via Jupiter for Solana tokens.
-    if (primary.get("chainId") or "").lower() == "solana":
+    if str(primary.get("chainId") or "").lower() == "solana":
         from memecheck.common.jupiter import estimate_realistic_buy_for_solana
-        base_mint = (primary.get("baseToken") or {}).get("address")
-        quote_mint = (primary.get("quoteToken") or {}).get("address")
+        base_mint = obj(primary.get("baseToken")).get("address")
+        quote_mint = obj(primary.get("quoteToken")).get("address")
         if base_mint and quote_mint:
-            jq = estimate_realistic_buy_for_solana(
-                base_mint=str(base_mint),
-                quote_mint=str(quote_mint),
-                buy_size_usd=buy_size_usd,
-                quote_price_usd=qp_usd,
-            )
+            # Jupiter's quote is a second opinion. If its answer cannot be read, the
+            # single-pool result above stands as it is.
+            try:
+                jq = estimate_realistic_buy_for_solana(
+                    base_mint=str(base_mint),
+                    quote_mint=str(quote_mint),
+                    buy_size_usd=buy_size_usd,
+                    quote_price_usd=qp_usd,
+                )
+            except Exception:  # noqa: BLE001
+                jq = None
             if jq is not None:
                 metrics["jupiter_price_impact_pct"] = jq.price_impact_pct
                 metrics["jupiter_route_hops"] = jq.route_hops
@@ -146,7 +185,30 @@ def _analyze_exit_liquidity(
                     "  Realistic (Jupiter): quote unavailable; V2 estimate only."
                 )
 
-    return flags, notes, metrics
+
+def _read(
+    what: str,
+    analyze: Callable[..., tuple[list[str], list[str], dict[str, Any]]],
+    *args: Any,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """Run one analyzer; an answer it cannot read becomes a check that did not run.
+
+    The analyzers read every field defensively and keep what they found when a part
+    of an answer defeats them, so this is the last line and should never be
+    reached: whatever shape an answer takes, the scan ends with a verdict and its
+    documented exit code, never with a traceback (whose exit code, 1, means "red
+    flags"). What it cannot do is keep flags the analyzer had found; that is why
+    the analyzers do that themselves.
+    """
+    try:
+        return analyze(*args)
+    except Exception as e:  # noqa: BLE001
+        reason = f"{what} — its answer could not be read ({type(e).__name__})"
+        return [], [f"{what}: the answer could not be read ({type(e).__name__})."], {
+            "available": False,
+            "error_reason": reason,
+            "not_checked": [reason],
+        }
 
 
 def run_token(
@@ -158,30 +220,46 @@ def run_token(
     fee_bps_override: Optional[int] = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the full check. Returns (result_dict, exit_code).
-       Prints human-readable output unless as_json=True."""
+       Prints human-readable output unless as_json=True.
+
+    Exit codes: 0 every check ran and none raised a flag; 1 red flags (RISKY or
+    HARD PASS); 2 honeypot; 3 no flags but one or more checks did not run, or no
+    pool was found for the address at all. `result["not_checked"]` lists what did
+    not run, `result["complete"]` is False whenever that list is not empty, and
+    `result["market_data"]` is False when no pool was found (whatever the verdict).
+    """
     result: dict[str, Any] = {
         "address": addr,
         "forced_chain": forced_chain,
         "chain_type": "solana" if is_solana_address(addr) else "evm",
+        "chain": None,
+        "market_data": False,
         "sources": {},
         "flags": [],
+        "not_checked": [],
+        "complete": False,
         "verdict": None,
     }
     if not as_json:
         print(f"\n########## memecheck: {addr} ##########")
 
     p, pairs, err = fetch_dex_pairs(addr, forced_chain)
-    if err:
-        result["sources"]["dexscreener"] = {"error": err}
-        if not as_json:
-            print(f"[DexScreener] {err}")
+    # The chain the token is on: the one asked for, else the one its pools are on.
+    chain_name: Optional[str] = normalise_chain(forced_chain) or (
+        (str(p.get("chainId") or "").lower() or None) if p else None
+    )
+    if chain_name is None and is_solana_address(addr):
+        chain_name = "solana"
+    result["chain"] = chain_name
+    result["market_data"] = bool(p)
 
     all_flags: list[str] = []
+    not_checked: list[str] = []
     dex_metrics: Optional[dict[str, Any]] = None
     honeypot_metrics: Optional[dict[str, Any]] = None
 
     if p:
-        f, notes, dex_metrics = analyze_dexscreener(p, pairs)
+        f, notes, dex_metrics = _read("market data", analyze_dexscreener, p, pairs)
         result["sources"]["dexscreener"] = {
             "flags": f, "notes": notes, "metrics": dex_metrics
         }
@@ -190,12 +268,24 @@ def run_token(
             for n in notes:
                 print(f"  {n}")
         all_flags += f
+        not_checked += dex_metrics["not_checked"]
+    else:
+        block = dexscreener_not_run(err)
+        result["sources"]["dexscreener"] = block
+        if not as_json:
+            print(f"[DexScreener] {block['error']}")
+        not_checked += block["not_checked"]
 
     # Exit-liquidity simulator runs only when the user specifies --buy-size,
     # because it's a per-user question (how much do you intend to put in?).
-    if p and buy_size_usd is not None and buy_size_usd > 0:
-        f, notes, exit_metrics = _analyze_exit_liquidity(
-            p, buy_size_usd, max_slippage_pct, fee_bps_override
+    # A size that is not a positive number was asked for and cannot be simulated:
+    # that is a check that did not run, not a check that was not wanted.
+    if buy_size_usd is not None and not (math.isfinite(buy_size_usd) and buy_size_usd > 0):
+        not_checked.append(f"price impact (a buy size of {buy_size_usd!r} is not a positive number)")
+    elif p and buy_size_usd is not None:
+        f, notes, exit_metrics = _read(
+            "exit-liquidity simulator", _analyze_exit_liquidity,
+            p, buy_size_usd, max_slippage_pct, fee_bps_override,
         )
         result["sources"]["exit_simulator"] = {
             "flags": f, "notes": notes, "metrics": exit_metrics
@@ -205,10 +295,29 @@ def run_token(
             for n in notes:
                 print(f"  {n}")
         all_flags += f
+        if exit_metrics.get("not_checked"):
+            not_checked += exit_metrics["not_checked"]
+        elif not exit_metrics.get("supported"):
+            not_checked.append(
+                f"price impact of a {fmt_usd(buy_size_usd)} buy (the pool's reserves gave no figure)"
+            )
 
     if is_solana_address(addr):
         rep = fetch_rugcheck(addr)
-        f, notes, rc_metrics = analyze_rugcheck(rep)
+        f, notes, rc_metrics = _read("contract and holders (RugCheck)", analyze_rugcheck, rep)
+        # DexScreener gives no liquidity figure for bonding-curve pools, and none at
+        # all for a token it does not list. RugCheck's report carries one (the dollars
+        # in all the pools it knows), so the thin-liquidity check runs on that.
+        dex_liquidity = dex_metrics.get("liquidity_usd") if dex_metrics else None
+        rugcheck_liquidity = number(rc_metrics.get("total_market_liquidity_usd"))
+        if dex_liquidity is None and rugcheck_liquidity is not None:
+            notes.append(f"Liquidity in the pools RugCheck lists: {fmt_usd(rugcheck_liquidity)}")
+            if rugcheck_liquidity < THIN_LIQ_USD:
+                f.append(
+                    f"Thin liquidity ({fmt_usd(rugcheck_liquidity)}, RugCheck's figure) — "
+                    "you ARE the slippage on the way out."
+                )
+            not_checked[:] = [item for item in not_checked if not item.startswith("liquidity size")]
         result["sources"]["rugcheck"] = {
             "flags": f, "notes": notes, "metrics": rc_metrics
         }
@@ -217,22 +326,54 @@ def run_token(
             for n in notes:
                 print(f"  {n}")
         all_flags += f
+        not_checked += rc_metrics["not_checked"]
     else:
-        chain = forced_chain or (p.get("chainId") if p else None) or "ethereum"
-        cid = EVM_CHAIN_IDS.get(str(chain).lower(), 1)
-        hp = fetch_honeypot(addr, cid)
-        f, notes, honeypot_metrics = analyze_honeypot(hp)
+        # honeypot.is is asked about one chain.
+        cid = EVM_CHAIN_IDS.get(chain_name) if chain_name else None
+        assumed_ethereum = cid is None
+        if cid is None:
+            # The chain is unknown, or it is one this tool has no chain id for. Up to
+            # 0.7.2 the question then went to Ethereum without a word. It still goes
+            # there, because a trap found at this address on Ethereum is worth knowing
+            # (a fork such as PulseChain carries the same contracts at the same
+            # addresses). What it cannot do is clear the token: a pass on Ethereum
+            # says nothing about another chain, so the check is listed as not run.
+            why = (
+                "the chain is unknown: no pool with a readable chain was found and no --chain was given"
+                if chain_name is None else f"no contract check exists here for chain '{chain_name}'"
+            )
+            hp = fetch_honeypot(addr, 1)
+            f, notes, honeypot_metrics = _read("contract (honeypot.is)", analyze_honeypot, hp)
+            f = [f"{flag} [honeypot.is was asked about this address on Ethereum]" for flag in f]
+            notes = [f"Asked about this address on Ethereum: {why}.",
+                     "A flag here counts. A pass here does not clear the token on its own chain."] + notes
+            honeypot_metrics["asked_about"] = "ethereum"
+            honeypot_metrics["not_checked"] = [
+                f"contract (honeypot, sell tax, source) on the token's own chain — {why}"
+            ]
+        else:
+            hp = fetch_honeypot(addr, cid)
+            f, notes, honeypot_metrics = _read("contract (honeypot.is)", analyze_honeypot, hp)
         result["sources"]["honeypot"] = {
-            "chain_id": cid, "flags": f, "notes": notes, "metrics": honeypot_metrics
+            "chain_id": 1 if assumed_ethereum else cid,
+            "chain_assumed": assumed_ethereum,
+            "flags": f, "notes": notes, "metrics": honeypot_metrics,
         }
         if not as_json:
-            print(f"\n--- Contract (honeypot.is / EVM chainID {cid}) ---")
+            label = (
+                f"Ethereum, asked in place of {chain_name or 'an unknown chain'}"
+                if assumed_ethereum else f"EVM chainID {cid}"
+            )
+            print(f"\n--- Contract (honeypot.is / {label}) ---")
             for n in notes:
                 print(f"  {n}")
         all_flags += f
+        not_checked += honeypot_metrics["not_checked"]
 
-    verdict = make_verdict(all_flags, honeypot_metrics)
+    verdict = make_verdict(all_flags, honeypot_metrics, not_checked, market_data=bool(p))
     result["flags"] = all_flags
+    result["not_checked"] = not_checked
+    result["complete"] = not not_checked
     result["verdict"] = verdict
 
     if not as_json:
@@ -240,10 +381,17 @@ def run_token(
         if all_flags:
             for fl in all_flags:
                 print(f"  [!] {fl}")
+        if not_checked:
+            print("\n================ NOT CHECKED ================")
+            for item in not_checked:
+                print(f"  [?] {item}")
         print(f"\nVerdict: {verdict}")
+        if not_checked and all_flags:
+            open_checks = len(not_checked)
+            print(
+                f"         ({open_checks} check{'s' if open_checks != 1 else ''} did not run; "
+                "the flags above are a minimum.)"
+            )
         print("Not financial advice. The checks catch rugs, not bad bets.")
 
-    code = exit_code_for(verdict, all_flags)
-    if not p and not result["sources"]:
-        code = 3
-    return result, code
+    return result, exit_code_for(verdict, all_flags)

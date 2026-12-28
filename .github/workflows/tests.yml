@@ -14,10 +14,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # the tags too: one test runs the code of v0.7.2 next to this one
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -37,6 +39,52 @@ jobs:
         run: |
           python -m memecheck --help
           python -m memecheck calc --liq 0.01 --lev 5
+
+  package:
+    name: built wheel installs and runs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build the sdist and the wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Install the wheel into a clean environment and run it from elsewhere
+        run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/clean/bin/memecheck --help
+          /tmp/clean/bin/memecheck calc --liq 0.01 --lev 5
+          /tmp/clean/bin/memecheck plan --account 1000 --entry 100 --stop 96 --leverage 5
+          /tmp/clean/bin/python -c "import memecheck.monitor.runner, memecheck.monitor.cex_runner, memecheck.monitor.action.alert, memecheck.scanner.runner, memecheck.common.mmr_tiers"
+          test "$(/tmp/clean/bin/pip list --format=freeze | grep -v -i -E '^(pip|setuptools|wheel|memecheck)==' | wc -l)" -eq 0
+
+  compare:
+    name: never milder than 0.7.2
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Unpack the code of the v0.7.2 tag next to this one
+        run: |
+          mkdir /tmp/v072
+          git archive v0.7.2 memecheck | tar -x -C /tmp/v072
+
+      - name: Run both on the same generated answers and tapes
+        run: python scripts/compare_with_0_7_2.py --old /tmp/v072
 
   typecheck:
     name: mypy

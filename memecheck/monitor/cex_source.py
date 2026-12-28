@@ -7,6 +7,11 @@ without changes downstream.
 Produces `CexPerpEvent` instead of `LiquidityEvent` because the per-tick
 data shape is different: CEX perps don't have "liquidity in USD" as the
 primary signal — funding rate, basis, and open interest matter more.
+
+A poll that gives no reading puts a `SourceGap` into the stream, as the DEX
+source does, so that the monitor can say it is blind. Up to 0.7.2 a failed
+poll produced nothing, and an exchange that stopped answering looked like a
+quiet market.
 """
 
 from __future__ import annotations
@@ -14,9 +19,11 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional, Union
 
 from memecheck.common.cex_health import fetch_cex_ticker
+from memecheck.common.format import number
+from memecheck.monitor.source import SourceGap
 
 
 @dataclass(frozen=True)
@@ -60,12 +67,25 @@ class CexPerpPollSource:
                 f"Symbol {self._symbol} not found on Kraken Futures"
             )
         self._first_ticker: Optional[dict[str, Any]] = ticker
+        self._last_error: str = ""
+
+    def _fail(self, message: str) -> None:
+        self._last_error = message
+        self._on_error(f"poll error: {message}")
 
     @property
     def symbol(self) -> str:
         return self._symbol
 
     def _poll_once(self) -> Optional[CexPerpEvent]:
+        """One poll: a reading, or None with the reason recorded. Never raises."""
+        try:
+            return self._poll()
+        except Exception as e:  # noqa: BLE001
+            self._fail(f"unexpected answer ({type(e).__name__})")
+            return None
+
+    def _poll(self) -> Optional[CexPerpEvent]:
         # Reuse the eager first fetch for the first tick so we don't waste
         # an extra round trip.
         ticker: Optional[dict[str, Any]]
@@ -75,21 +95,20 @@ class CexPerpPollSource:
         else:
             ticker = fetch_cex_ticker(self._symbol)
         if ticker is None:
-            self._on_error(f"poll error: {self._symbol} disappeared from ticker feed")
+            # fetch_cex_ticker gives None both when Kraken does not answer and when
+            # its answer no longer has the contract; the two cannot be told apart here.
+            self._fail(f"no ticker for {self._symbol} (Kraken did not answer, or no longer lists it)")
             return None
         return self._event_from_ticker(ticker)
 
     def _event_from_ticker(self, t: dict[str, Any]) -> Optional[CexPerpEvent]:
         def _f(x: Any) -> Optional[float]:
-            try:
-                return float(x) if x is not None else None
-            except (TypeError, ValueError):
-                return None
+            return number(x)       # finite numbers only: nan, inf and oversized integers are "not there"
 
         mark = _f(t.get("markPrice"))
         index = _f(t.get("indexPrice"))
         if mark is None or mark <= 0:
-            self._on_error("poll error: missing or zero mark price")
+            self._fail("missing or zero mark price")
             return None
 
         raw_fund = _f(t.get("fundingRate"))
@@ -128,10 +147,25 @@ class CexPerpPollSource:
             change_24h_pct=_f(t.get("change24h")),
         )
 
-    async def stream(self) -> AsyncIterator[CexPerpEvent]:
+    async def stream(self) -> AsyncIterator[Union[CexPerpEvent, SourceGap]]:
         loop = asyncio.get_running_loop()
+        failures = 0
+        last_reading_ts: Optional[float] = None
         while True:
             event = await loop.run_in_executor(None, self._poll_once)
             if event is not None:
+                failures = 0
+                last_reading_ts = event.ts
                 yield event
+            else:
+                failures += 1
+                now = time.time()
+                yield SourceGap(
+                    ts=now,
+                    consecutive_failures=failures,
+                    error=self._last_error or "no reading",
+                    seconds_since_last_reading=(
+                        now - last_reading_ts if last_reading_ts is not None else None
+                    ),
+                )
             await asyncio.sleep(self._interval)

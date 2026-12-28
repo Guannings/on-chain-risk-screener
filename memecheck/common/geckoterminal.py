@@ -82,17 +82,29 @@ def _split_name(name: Optional[str]) -> tuple[Optional[str], Optional[str]]:
 def _to_float(x: Any) -> Optional[float]:
     try:
         return float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _gt_pool_to_ds_pair(pool: dict[str, Any], gt_chain_slug: str) -> Optional[dict[str, Any]]:
     """Convert one GT pool JSON to a DexScreener-shaped pair dict.
 
-    Returns None if the pool is unusable (missing core price / depth).
+    Returns None if the pool is unusable (missing core price / depth), or if
+    its JSON is not shaped as expected.
     """
-    attrs = pool.get("attributes") or {}
-    rels = pool.get("relationships") or {}
+    try:
+        return _convert_gt_pool(pool, gt_chain_slug)
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return None
+
+
+def _convert_gt_pool(pool: dict[str, Any], gt_chain_slug: str) -> Optional[dict[str, Any]]:
+    attrs = pool.get("attributes")
+    rels = pool.get("relationships")
+    if not isinstance(attrs, dict):
+        return None
+    if not isinstance(rels, dict):
+        rels = {}
 
     price_usd = _to_float(attrs.get("base_token_price_usd"))
     price_native = _to_float(attrs.get("base_token_price_native_currency"))
@@ -116,10 +128,13 @@ def _gt_pool_to_ds_pair(pool: dict[str, Any], gt_chain_slug: str) -> Optional[di
     h24_vol = _to_float(volume_block.get("h24"))
     h1_vol = _to_float(volume_block.get("h1"))
 
+    # Transaction counts only when GT states them: counts that are absent are
+    # unknown, and writing zeros would read as "no trades".
     txns_block = attrs.get("transactions") or {}
-    h24_tx = txns_block.get("h24") or {}
-    h24_buys = int(h24_tx.get("buys") or 0)
-    h24_sells = int(h24_tx.get("sells") or 0)
+    h24_tx = txns_block.get("h24") if isinstance(txns_block, dict) else None
+    txns: dict[str, Any] = {}
+    if isinstance(h24_tx, dict) and h24_tx.get("buys") is not None and h24_tx.get("sells") is not None:
+        txns = {"h24": {"buys": int(h24_tx["buys"]), "sells": int(h24_tx["sells"])}}
 
     return {
         "_source": "geckoterminal",
@@ -132,7 +147,7 @@ def _gt_pool_to_ds_pair(pool: dict[str, Any], gt_chain_slug: str) -> Optional[di
         "priceNative": str(price_native),
         "liquidity": {"usd": reserve_usd},
         "volume": {"h24": h24_vol, "h1": h1_vol},
-        "txns": {"h24": {"buys": h24_buys, "sells": h24_sells}},
+        "txns": txns,
         "pairCreatedAt": _parse_iso_to_ms(attrs.get("pool_created_at")),
         "fdv": _to_float(attrs.get("fdv_usd")),
         "marketCap": _to_float(attrs.get("market_cap_usd")),
@@ -159,10 +174,14 @@ def fetch_geckoterminal(
     for slug in candidates:
         url = f"https://api.geckoterminal.com/api/v2/networks/{slug}/tokens/{addr}/pools"
         data = get_json(url, timeout=15)
+        if not isinstance(data, dict):
+            last_err = "unexpected answer from GeckoTerminal (not a JSON object)"
+            continue
         if "_error" in data:
             last_err = data["_error"]
             continue
-        pools = data.get("data") or []
+        listed = data.get("data")
+        pools = [pool for pool in listed if isinstance(pool, dict)] if isinstance(listed, list) else []
         if not pools:
             continue
         converted = [

@@ -37,15 +37,15 @@ Math (constant-product V2-style AMM, single hop):
       5. price_impact    = (X_quote / tokens_out) / (R_quote / R_base) - 1
 
 Concentrated-liquidity pools (Uni V3, Orca Whirlpool, Meteora DLMM) violate
-the constant-product assumption around the active tick. We treat the V2
-calculation as a lower bound on the impact on those — it tends to
-under-estimate price impact when the trade crosses ticks, so the verdict is
-conservative in the right direction (says "at least this bad") rather than
-falsely optimistic.
+the constant-product assumption around the active tick. The V2 calculation
+is applied to them anyway and is then a rough guide, not a bound: it can be
+too high for a small trade inside a range where the liquidity is
+concentrated, and too low for a trade large enough to run past that range.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any, Optional
 
 # Per-DEX swap fee in basis points. Conservative defaults when uncertain.
@@ -72,7 +72,7 @@ DEFAULT_FEE_BPS: int = 30  # Uniswap-V2-equivalent — slightly conservative
 
 def fee_bps_for_dex(dex_id: Optional[str]) -> int:
     """Look up the typical fee for a DexScreener dexId, or fall back to default."""
-    if not dex_id:
+    if not dex_id or not isinstance(dex_id, str):
         return DEFAULT_FEE_BPS
     return _DEX_FEE_BPS.get(dex_id.lower(), DEFAULT_FEE_BPS)
 
@@ -99,30 +99,41 @@ def derive_reserves(pair: dict[str, Any]) -> Optional[tuple[float, float, float]
     back to deriving from `liquidity.usd` + `priceUsd` + `priceNative`
     assuming a balanced V2-style pool.
     """
-    liq = pair.get("liquidity") or {}
+    liq = pair.get("liquidity")
+    if not isinstance(liq, dict):
+        liq = {}
     price_usd_raw = pair.get("priceUsd")
     price_native_raw = pair.get("priceNative")
 
     try:
         price_usd = float(price_usd_raw) if price_usd_raw is not None else None
         price_native = float(price_native_raw) if price_native_raw is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
-    if not price_usd or not price_native or price_native == 0:
+    # Both prices have to be positive, finite numbers. "nan" and "1e999" parse as
+    # floats; an infinite priceNative would price the quote token at $0 and make
+    # a full pool read as an empty one.
+    if price_usd is None or price_native is None:
+        return None
+    if not (_positive(price_usd) and _positive(price_native)):
         return None
 
     # priceUsd = USD per base token; priceNative = quote per base token
     # quote_price_usd = USD per quote token
     quote_price_usd = price_usd / price_native
+    if not _positive(quote_price_usd):
+        return None
 
     base = liq.get("base")
     quote = liq.get("quote")
     if base and quote:
         try:
-            return float(base), float(quote), quote_price_usd
-        except (TypeError, ValueError):
-            pass
+            reserves = (float(base), float(quote))
+        except (TypeError, ValueError, OverflowError):
+            reserves = None
+        if reserves is not None and _positive(reserves[0]) and _positive(reserves[1]):
+            return reserves[0], reserves[1], quote_price_usd
 
     # Fallback: derive from liquidity.usd assuming a balanced pool.
     # USD ≈ 2 * R_quote * P_quote_usd  →  R_quote ≈ USD / (2 * P_quote_usd)
@@ -132,11 +143,17 @@ def derive_reserves(pair: dict[str, Any]) -> Optional[tuple[float, float, float]
         try:
             r_quote = float(liq_usd) / (2 * quote_price_usd)
             r_base = r_quote / price_native
-            return r_base, r_quote, quote_price_usd
-        except (TypeError, ValueError, ZeroDivisionError):
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
             return None
+        if _positive(r_quote) and _positive(r_base):
+            return r_base, r_quote, quote_price_usd
 
     return None
+
+
+def _positive(x: float) -> bool:
+    """A finite number above zero."""
+    return math.isfinite(x) and x > 0
 
 
 def round_trip_slippage(
@@ -179,6 +196,8 @@ def round_trip_slippage(
 
     out["pool_quote_depth_usd"] = quote_reserve * quote_price_usd
     out["displayed_price_usd"] = (quote_reserve / base_reserve) * quote_price_usd
+    if not out["displayed_price_usd"] > 0:
+        return out      # figures so extreme that the price rounds to nothing: no impact can be stated
 
     # Step 1: buy. Convert USD → quote, then swap quote → base.
     buy_size_quote = buy_size_usd / quote_price_usd

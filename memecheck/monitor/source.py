@@ -1,37 +1,34 @@
 """Async liquidity sources.
 
-A monitor's `source` produces a stream of `LiquidityEvent`s — one event per
-observation of the pool's reserves and derived price. The rest of the
-monitor pipeline (state → decision → action) consumes from this stream and
-does not care which source produced it.
+A monitor's `source` produces a stream: a `LiquidityEvent` for each
+observation of the pool's reserves and derived price, and a `SourceGap` for
+each poll that produced none. The rest of the monitor pipeline
+(state → decision → action) consumes from this stream and does not care
+which source produced it.
 
-Phase 1a ships one implementation:
+One implementation ships:
 
     DexScreenerPollSource
       Polls https://api.dexscreener.com/latest/dex/pairs/{chain}/{pairAddr}
       every `interval` seconds. Resolves the deepest pool for the token
-      at construction time via the existing scanner's fetch_dexscreener.
+      at construction time via the existing scanner's fetch_dex_pairs.
       No new runtime deps — uses stdlib urllib via asyncio.run_in_executor.
 
-Phase 1b will add:
-
-    RaydiumVaultSource
-      Subscribes to the pool's two vault accounts via the Solana RPC
-      websocket (`accountSubscribe`, jsonParsed encoding). Sub-second
-      latency. Solana Raydium AMM v4 only.
-
-Both sources yield the same `LiquidityEvent` shape, so the rest of the
-monitor is source-agnostic.
+Why gaps are part of the stream: up to 0.7.2 a failed poll produced nothing
+at all. A pool that was drained, delisted or simply unreachable therefore
+looked, to the rest of the monitor, like a quiet pool — no tick, no decision,
+no alert, nothing in the audit log — at the one moment the monitor exists for.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional, Union
 
-from memecheck.common.http import get_json
+from memecheck.common.http import as_object, get_json
 from memecheck.common.liquidity_math import derive_reserves
 from memecheck.common.sources import fetch_dex_pairs
 
@@ -53,10 +50,24 @@ class LiquidityEvent:
     raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
+@dataclass(frozen=True)
+class SourceGap:
+    """One poll that gave no reading."""
+
+    ts: float                              # unix-epoch seconds of the failed poll
+    consecutive_failures: int              # failed polls in a row, this one included
+    error: str                             # what went wrong, in the source's words
+    seconds_since_last_reading: Optional[float] = None   # None before the first reading
+    pool_missing: bool = False             # the source answered, without the pool in it
+
+
+StreamItem = Union[LiquidityEvent, SourceGap]
+
+
 class LiquiditySource:
     """Abstract async source. Implementations override `stream()`."""
 
-    def stream(self) -> AsyncIterator[LiquidityEvent]:
+    def stream(self) -> AsyncIterator[StreamItem]:
         raise NotImplementedError
 
 
@@ -94,17 +105,71 @@ def _resolve_pool(addr: str, forced_chain: Optional[str]) -> _ResolvedPool:
     )
 
 
+def _is_zero(x: Any) -> bool:
+    """True when x is a number (or a string holding one) equal to zero."""
+    if x is None or isinstance(x, bool):
+        return False
+    try:
+        return float(x) == 0.0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _reports_empty_pool(pair: dict[str, Any]) -> bool:
+    """True when the pair's liquidity block is there and says the pool holds nothing.
+
+    Different from a block that is missing: missing is unknown, zero is a reading.
+    """
+    liq = pair.get("liquidity")
+    if not isinstance(liq, dict):
+        return False
+    if _is_zero(liq.get("usd")):
+        return True
+    return liq.get("usd") is None and (_is_zero(liq.get("base")) or _is_zero(liq.get("quote")))
+
+
 def _event_from_pair(pair: dict[str, Any], pool: _ResolvedPool) -> Optional[LiquidityEvent]:
     """Build a LiquidityEvent from a DexScreener pair JSON. None if unusable."""
-    derived = derive_reserves(pair)
+    try:
+        derived = derive_reserves(pair)
+    except (AttributeError, TypeError, ValueError):
+        derived = None          # a liquidity block that is not an object, and the like
     if derived is None:
+        if _reports_empty_pool(pair):
+            # A drained pool. Reserves cannot be derived from it, and it is the most
+            # important reading there is: liquidity zero.
+            try:
+                last_price = float(pair.get("priceUsd") or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                last_price = 0.0
+            return LiquidityEvent(
+                ts=time.time(),
+                base_reserve=0.0,
+                quote_reserve=0.0,
+                quote_price_usd=0.0,
+                liquidity_usd=0.0,
+                price_usd=last_price,
+                source="dexscreener-poll",
+                chain=pool.chain,
+                pair_address=pool.pair_address,
+                raw={
+                    "chain": pool.chain,
+                    "pair_address": pool.pair_address,
+                    "dex_id": pool.dex_id,
+                    "empty_pool": True,
+                },
+            )
         return None
     base_r, quote_r, qp_usd = derived
+    if not all(math.isfinite(v) and v >= 0 for v in (base_r, quote_r, qp_usd)):
+        return None             # nan, inf or a negative reserve is not a reading
     price_usd_raw = pair.get("priceUsd")
     price_usd: Optional[float]
     try:
         price_usd = float(price_usd_raw) if price_usd_raw is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        price_usd = None
+    if price_usd is not None and not (math.isfinite(price_usd) and price_usd >= 0):
         price_usd = None
     if price_usd is None:
         # Fall back to constant-product derived price.
@@ -186,33 +251,54 @@ class DexScreenerPollSource(LiquiditySource):
         self._enable_migration = enable_migration_resolve
         self._initial_liquidity_usd: Optional[float] = None
         self._last_migration_check_ts: float = 0.0
+        # Why the latest poll gave no reading, for the SourceGap the stream yields.
+        self._last_error: str = ""
+        self._last_error_pool_missing: bool = False
+
+    def _fail(self, message: str, *, pool_missing: bool = False) -> None:
+        self._last_error = message
+        self._last_error_pool_missing = pool_missing
+        self._on_error(f"poll error: {message}")
 
     @property
     def pool(self) -> _ResolvedPool:
         return self._pool
 
     def _poll_once(self) -> Optional[LiquidityEvent]:
+        """One poll: a reading, or None with the reason recorded. Never raises.
+
+        Whatever shape the answer takes, the stream has to survive it: a monitor
+        that dies on one odd answer is silent from then on.
+        """
+        try:
+            return self._poll()
+        except Exception as e:  # noqa: BLE001
+            self._fail(f"unexpected answer ({type(e).__name__})")
+            return None
+
+    def _poll(self) -> Optional[LiquidityEvent]:
         url = (
             f"https://api.dexscreener.com/latest/dex/pairs/"
             f"{self._pool.chain}/{self._pool.pair_address}"
         )
         t_start = time.monotonic()
-        data = get_json(url)
+        data = as_object(get_json(url), "DexScreener")
         fetch_s = time.monotonic() - t_start
         if "_error" in data:
-            self._on_error(f"poll error: {data['_error']}")
+            self._fail(str(data["_error"]))
             return None
         # /pairs endpoint returns either {"pair": {...}} or {"pairs": [...]}.
         pair = data.get("pair")
         if not pair:
-            pairs = data.get("pairs") or []
-            pair = pairs[0] if pairs else None
-        if not pair:
-            self._on_error("poll error: empty pair payload")
+            pairs = data.get("pairs")
+            pair = pairs[0] if isinstance(pairs, list) and pairs else None
+        if not isinstance(pair, dict):
+            # The source answered and the pool is not in the answer.
+            self._fail("empty pair payload", pool_missing=True)
             return None
         event = _event_from_pair(pair, self._pool)
         if event is None:
-            self._on_error("poll error: could not derive reserves")
+            self._fail("could not derive reserves")
             return None
         # Re-emit with the measured fetch duration attached.
         event = LiquidityEvent(
@@ -232,9 +318,15 @@ class DexScreenerPollSource(LiquiditySource):
         if self._initial_liquidity_usd is None:
             self._initial_liquidity_usd = event.liquidity_usd
             return event
-        # Check migration eligibility.
-        if self._enable_migration:
-            self._maybe_resolve_migration(event)
+        # Check migration eligibility. Not on a reading of zero: an emptied pool is
+        # the event this monitor exists for, and "at least 1.5 times the current
+        # depth" is true of any other pool then, however small. And never at the
+        # price of the reading: whatever the lookup does, the reading is returned.
+        if self._enable_migration and not event.raw.get("empty_pool"):
+            try:
+                self._maybe_resolve_migration(event)
+            except Exception as e:  # noqa: BLE001
+                self._on_error(f"migration check failed ({type(e).__name__}); still watching the same pool")
         return event
 
     def _maybe_resolve_migration(self, event: LiquidityEvent) -> None:
@@ -268,8 +360,11 @@ class DexScreenerPollSource(LiquiditySource):
         data = get_json(url)
         if "_error" in data:
             return
-        pair = data.get("pair") or (data.get("pairs") or [None])[0]
-        if not pair:
+        if not isinstance(data, dict):
+            return
+        listed = data.get("pairs")
+        pair = data.get("pair") or (listed[0] if isinstance(listed, list) and listed else None)
+        if not isinstance(pair, dict):
             return
         cand_event = _event_from_pair(pair, candidate)
         if cand_event is None:
@@ -279,22 +374,39 @@ class DexScreenerPollSource(LiquiditySource):
 
         # Switch.
         old_pool = self._pool
+        old_baseline = self._initial_liquidity_usd
         self._pool = candidate
         self._initial_liquidity_usd = cand_event.liquidity_usd
         self._on_error(
             MIGRATION_NOTICE_PREFIX
             + f"watched pool dropped to ${event.liquidity_usd:,.0f} "
               f"(<{_MIGRATION_LIQ_DROP_FRACTION*100:.0f}% of baseline "
-              f"${self._initial_liquidity_usd:,.0f}); new deepest pool has "
+              f"${old_baseline:,.0f}); new deepest pool has "
               f"${cand_event.liquidity_usd:,.0f}. Switching "
               f"{old_pool.dex_id or '?'}/{old_pool.pair_address[:8]}... "
               f"→ {candidate.dex_id or '?'}/{candidate.pair_address[:8]}..."
         )
 
-    async def stream(self) -> AsyncIterator[LiquidityEvent]:
+    async def stream(self) -> AsyncIterator[StreamItem]:
         loop = asyncio.get_running_loop()
+        failures = 0
+        last_reading_ts: Optional[float] = None
         while True:
             event = await loop.run_in_executor(None, self._poll_once)
             if event is not None:
+                failures = 0
+                last_reading_ts = event.ts
                 yield event
+            else:
+                failures += 1
+                now = time.time()
+                yield SourceGap(
+                    ts=now,
+                    consecutive_failures=failures,
+                    error=self._last_error or "no reading",
+                    seconds_since_last_reading=(
+                        now - last_reading_ts if last_reading_ts is not None else None
+                    ),
+                    pool_missing=self._last_error_pool_missing,
+                )
             await asyncio.sleep(self._interval)

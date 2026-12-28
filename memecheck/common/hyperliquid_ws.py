@@ -60,7 +60,7 @@ class HLMids:
 def _to_float(x: object) -> Optional[float]:
     try:
         return float(x)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

@@ -129,7 +129,8 @@ def test_score_flags_serial_rugger(monkeypatch) -> None:
     r = score_deployer("CURRENT_MINT", self_mint="CURRENT_MINT")
     assert r.deployer == "DEPLOYER"
     assert r.flag is not None
-    assert "strong serial-rugger" in r.flag
+    assert "7 of 8 dead" in r.flag and "serial-launcher" in r.flag
+    assert "rugged" not in r.flag   # dead is what is measured; a rug is not
     assert r.dead_count == 7
     assert r.sampled_count == 8
 

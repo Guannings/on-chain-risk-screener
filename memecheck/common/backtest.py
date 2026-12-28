@@ -14,12 +14,34 @@ and recall vs labels.
 A "rug" is considered detected if any `ALERT` or `EXECUTE` decision fires
 within `--tolerance` seconds of a labelled `rug` event. Precision is
 detections / total non-NONE decisions; recall is detections / total rugs.
+
+One tape is one pool, in time order
+-----------------------------------
+The decision engine measures everything against the first row (L0) and over
+rolling time windows, so a tape has to be a single pool's readings in the
+order they were taken. Several pools are replayed one tape at a time
+(`replay_corpus`, `memecheck backtest --corpus DIR`), each with its own L0.
+
+Up to 0.7.2 the corpus builder joined its tapes into one file, 10 days apart,
+although they ran 24 to 42 days each. The joined tape went back in time three
+times, measured every pool against the first pool's first row, and matched a
+labelled moment to whichever pool's rows shared its timestamp. Replaying that
+file is what produced the "100% recall" this project used to state. `_load_tape`
+now refuses a tape that goes back in time.
+
+What a replay can and cannot show
+---------------------------------
+Recall alone says little: an alarm that is always on has 100% of it. Read it
+next to the share of rows on which the alarm was on at all. And the windowed
+rules (10 s, 60 s, 300 s) only evaluate on tapes sampled about as often as the
+live monitor polls; on hourly bars nothing but the critical floor can fire.
 """
 
 from __future__ import annotations
 
 import csv
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -76,13 +98,26 @@ def _load_tape(path: Path) -> list[LiquidityEvent]:
     events: list[LiquidityEvent] = []
     with path.open("r", newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        for row in reader:
+        for number, row in enumerate(reader, start=1):
             try:
                 ts = float(row["timestamp"])
                 liq = float(row["liquidity_usd"])
                 price = float(row["price_usd"])
             except (KeyError, ValueError, TypeError) as e:
                 raise ValueError(f"bad tape row {row!r}: {e}")
+            # "nan" and "inf" parse as floats. Every comparison with nan is false, so
+            # such a row would pass through the rules as if nothing had happened.
+            if not (math.isfinite(ts) and math.isfinite(liq) and math.isfinite(price)) or liq < 0:
+                raise ValueError(
+                    f"bad tape row {number}: timestamp, liquidity_usd and price_usd have to be "
+                    f"finite numbers, and liquidity_usd not negative ({row!r})"
+                )
+            if events and ts < events[-1].ts:
+                raise ValueError(
+                    f"tape goes back in time at row {number} "
+                    f"({ts:g} after {events[-1].ts:g}). A tape is one pool's readings in "
+                    "time order; replay several pools one tape each (--corpus)."
+                )
             events.append(
                 LiquidityEvent(
                     ts=ts,
@@ -232,6 +267,123 @@ def replay(
     )
 
 
+@dataclass(frozen=True)
+class CorpusEvent:
+    """One labelled event of a corpus, replayed on its own tape."""
+    name: str
+    rows: int
+    alarm_rows: int                 # rows whose decision was ALERT or EXECUTE
+    labels: int                     # labelled events on the tape (the builder writes one)
+    detected: int                   # of those, how many had an alarm within the tolerance
+    rows_before_label: int          # rows earlier than the first label (less the tolerance)
+    alarm_rows_before_label: int    # of those, how many already had the alarm on
+
+
+def replay_corpus(
+    root: Path,
+    *,
+    config: DecisionConfig = DEFAULT_CONFIG,
+    tolerance_seconds: float = DEFAULT_TOLERANCE_SECONDS,
+) -> list[CorpusEvent]:
+    """Replay every `<root>/<event>/tape.csv` against its own `labels.csv`.
+
+    Each tape gets a fresh state and a fresh decision engine, so each pool is
+    measured against its own first row. Folders without both files are skipped.
+    """
+    out: list[CorpusEvent] = []
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()):
+        tape_path, labels_path = folder / "tape.csv", folder / "labels.csv"
+        if not tape_path.is_file() or not labels_path.is_file():
+            continue
+        tape = _load_tape(tape_path)
+        labels = _load_labels(labels_path)
+        report = replay(tape, config=config, labels=labels, tolerance_seconds=tolerance_seconds)
+        rug_times = [ts for ts, evt in labels if evt == "rug"]
+        cutoff = (min(rug_times) - tolerance_seconds) if rug_times else float("inf")
+        out.append(CorpusEvent(
+            name=folder.name,
+            rows=report.ticks,
+            alarm_rows=report.alert_count + report.execute_count,
+            labels=report.rugs_in_labels,
+            detected=report.rugs_detected,
+            rows_before_label=sum(1 for ev in tape if ev.ts < cutoff),
+            alarm_rows_before_label=sum(1 for a in report.actions if a["ts"] < cutoff),
+        ))
+    return out
+
+
+def format_corpus(events: list[CorpusEvent], tolerance_seconds: float) -> str:
+    lines = [
+        f"=== CORPUS REPLAY — {len(events)} event(s), each on its own tape ===",
+        f"  Tolerance: ±{tolerance_seconds:.0f}s around the labelled row",
+        "",
+        f"  {'event':<16s} {'rows':>6s} {'alarm on':>16s} {'at the label':>13s} {'on before it':>18s}",
+    ]
+    for e in events:
+        share = f"{e.alarm_rows} ({e.alarm_rows / e.rows:.0%})" if e.rows else "0"
+        before = (
+            f"{e.alarm_rows_before_label} of {e.rows_before_label}"
+            if e.rows_before_label else "-"
+        )
+        at_label = "-" if not e.labels else ("alarm" if e.detected == e.labels else "no alarm")
+        lines.append(f"  {e.name:<16s} {e.rows:>6d} {share:>16s} {at_label:>13s} {before:>18s}")
+    labelled = sum(e.labels for e in events)
+    detected = sum(e.detected for e in events)
+    rows = sum(e.rows for e in events)
+    alarms = sum(e.alarm_rows for e in events)
+    lines.append("")
+    lines.append(f"  Labelled events with an alarm at the label: {detected} of {labelled}")
+    if rows:
+        lines.append(f"  Rows with the alarm on:                     {alarms} of {rows} ({alarms / rows:.0%})")
+    lines.append(f"  For comparison, an alarm that is always on: {labelled} of {labelled}")
+    return "\n".join(lines)
+
+
+def run_corpus_cli(
+    corpus_dir: str,
+    *,
+    critical_ratio_override: Optional[float] = None,
+    as_json: bool = False,
+) -> int:
+    root = Path(corpus_dir)
+    if not root.is_dir():
+        print(f"backtest: no corpus folder at {root}", file=sys.stderr)
+        return 3
+    config = DEFAULT_CONFIG
+    if critical_ratio_override is not None:
+        config = _with_critical_ratio(critical_ratio_override)
+    try:
+        events = replay_corpus(root, config=config)
+    except (OSError, KeyError, ValueError) as e:
+        print(f"backtest: {e}", file=sys.stderr)
+        return 3
+    if not events:
+        print(f"backtest: no <event>/tape.csv + labels.csv pairs under {root}", file=sys.stderr)
+        return 3
+    if as_json:
+        print(json.dumps({
+            "corpus": str(root),
+            "tolerance_seconds": DEFAULT_TOLERANCE_SECONDS,
+            "events": [e.__dict__ for e in events],
+            "labelled": sum(e.labels for e in events),
+            "detected": sum(e.detected for e in events),
+        }, indent=2))
+    else:
+        print(format_corpus(events, DEFAULT_TOLERANCE_SECONDS))
+    return 0
+
+
+def _with_critical_ratio(critical_ratio: float) -> DecisionConfig:
+    return DecisionConfig(
+        critical_liq_ratio=critical_ratio,
+        large_event_pct=DEFAULT_CONFIG.large_event_pct,
+        large_event_debounce=DEFAULT_CONFIG.large_event_debounce,
+        slow_bleed_60s_pct=DEFAULT_CONFIG.slow_bleed_60s_pct,
+        slow_bleed_300s_pct=DEFAULT_CONFIG.slow_bleed_300s_pct,
+        slow_bleed_debounce=DEFAULT_CONFIG.slow_bleed_debounce,
+    )
+
+
 def format_report(report: BacktestReport) -> str:
     lines = []
     lines.append("=== BACKTEST REPORT ===")
@@ -286,37 +438,30 @@ def run_backtest_cli(
     as_json: bool = False,
 ) -> int:
     p = Path(tape_path)
-    if not p.exists():
-        print(f"backtest: tape not found at {p}", file=sys.stderr)
+    if not p.is_file():
+        print(f"backtest: no tape file at {p}", file=sys.stderr)
         return 3
     try:
         tape = _load_tape(p)
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         print(f"backtest: {e}", file=sys.stderr)
         return 3
 
     labels: Optional[list[tuple[float, str]]] = None
     if labels_path:
         lp = Path(labels_path)
-        if not lp.exists():
-            print(f"backtest: labels not found at {lp}", file=sys.stderr)
+        if not lp.is_file():
+            print(f"backtest: no labels file at {lp}", file=sys.stderr)
             return 3
         try:
             labels = _load_labels(lp)
-        except (KeyError, ValueError) as e:
+        except (OSError, KeyError, ValueError) as e:
             print(f"backtest: bad labels file: {e}", file=sys.stderr)
             return 3
 
     config = DEFAULT_CONFIG
     if critical_ratio_override is not None:
-        config = DecisionConfig(
-            critical_liq_ratio=critical_ratio_override,
-            large_event_pct=DEFAULT_CONFIG.large_event_pct,
-            large_event_debounce=DEFAULT_CONFIG.large_event_debounce,
-            slow_bleed_60s_pct=DEFAULT_CONFIG.slow_bleed_60s_pct,
-            slow_bleed_300s_pct=DEFAULT_CONFIG.slow_bleed_300s_pct,
-            slow_bleed_debounce=DEFAULT_CONFIG.slow_bleed_debounce,
-        )
+        config = _with_critical_ratio(critical_ratio_override)
 
     report = replay(tape, config=config, labels=labels)
 

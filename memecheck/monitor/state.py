@@ -10,10 +10,25 @@ Math (from the design doc):
     L_0                 = baseline (first event we observed when watch started)
     ΔL_W = (L_t - L_{t-W}) / L_{t-W}    over a window of W seconds
 
-The window-resolved event L_{t-W} is the OLDEST event whose ts is >= now - W;
-this is more robust than linear interpolation between samples and matches
-the "did the pool lose at least X% in the last W seconds" question the
-decision engine actually asks.
+ΔL_W is the lower of two readings of "the change over the last W seconds":
+
+  1. against the most recent reading taken at least W seconds before the
+     latest one: the last thing known at that moment. It is not used when it
+     is older than 2·W, because a reading from an hour ago says nothing about
+     the last ten seconds.
+  2. against the OLDEST reading inside the last W seconds, once the buffer
+     spans W seconds. This is the only reference 0.7.2 used.
+
+Why both. With readings exactly 5.0 s apart the two give the same answer.
+Real polls arrive 5.05 to 5.64 s apart (a 5 s sleep plus the request), and
+then reference 2 for the 10-second window is only ever one reading back: a
+drop that happened in one step is seen on one tick and gone on the next, so
+a rule asking for it on two ticks in a row could not fire. Reference 1 was
+added for that. Reference 2 is kept because without it some falls 0.7.2
+caught would be caught a tick later, or (a fall of 20.3% read against a
+slightly low reading) not at all, and after a gap in the readings
+reference 1 can be too old to use while reference 2 is there. Taking the
+lower of the two, a rule's condition holds whenever it held in 0.7.2.
 """
 
 from __future__ import annotations
@@ -43,7 +58,12 @@ class MonitorState:
     # ------------------------- mutation ----------------------------------
 
     def add(self, event: LiquidityEvent) -> None:
-        if self._baseline is None:
+        # The baseline is the first reading of a pool that has something in it. A
+        # watch started before the pool is funded takes its baseline when the
+        # liquidity arrives, as 0.7.2 did (there an empty pool gave no reading at
+        # all); until then the baseline is the empty first reading and the
+        # decision engine says so.
+        if self._baseline is None or (self._baseline.liquidity_usd <= 0 < event.liquidity_usd):
             self._baseline = event
         self._events.append(event)
 
@@ -59,7 +79,7 @@ class MonitorState:
 
     @property
     def baseline(self) -> Optional[LiquidityEvent]:
-        """First event observed since the monitor started. Used as L_0."""
+        """The first reading with liquidity in it (the very first one until there is one). Used as L_0."""
         return self._baseline
 
     # ------------------------- derived metrics ---------------------------
@@ -73,36 +93,56 @@ class MonitorState:
             return None
         return (self.current.liquidity_usd / base - 1.0) * 100.0
 
-    def windowed_delta_pct(self, window_seconds: float) -> Optional[float]:
-        """ΔL_W as a percentage. None if buffer doesn't span the window.
+    def reading_before(self, window_seconds: float) -> Optional[LiquidityEvent]:
+        """The reading that stands for "W seconds ago", or None.
 
-        Strict semantics: returns None unless the buffer holds at least
-        `window_seconds` of history. This prevents the decision engine
-        from firing on a "60s delta" computed from 10s of observations.
-        Once the buffer is wide enough, picks the OLDEST event whose ts
-        is >= (now - W) — i.e. the earliest sample still inside the
-        lookback window.
+        The most recent reading at least `window_seconds` older than the latest,
+        provided it is not more than twice that old.
         """
-        if self.current is None or len(self._events) < 2:
+        cur = self.current
+        if cur is None:
             return None
-        # Require enough history to honestly evaluate this window.
-        span = self.current.ts - self._events[0].ts
-        if span < window_seconds:
+        newest_allowed = cur.ts - window_seconds
+        # Buffer is small (≤512); a linear scan from the newest is fine and explicit.
+        for ev in reversed(self._events):
+            if ev is cur or ev.ts > newest_allowed:
+                continue
+            return ev if ev.ts >= cur.ts - 2 * window_seconds else None
+        return None
+
+    def oldest_reading_inside(self, window_seconds: float) -> Optional[LiquidityEvent]:
+        """The reference 0.7.2 used: the oldest reading inside the last W seconds.
+
+        None until the buffer spans W seconds (so that a "60s delta" is not
+        computed from 10s of observations), and when the only reading inside the
+        window is the latest one.
+        """
+        cur = self.current
+        if cur is None or len(self._events) < 2:
             return None
-        now_ts = self.current.ts
-        cutoff = now_ts - window_seconds
-        # Buffer is small (≤512); linear scan is fine and explicit.
-        oldest_in_window: Optional[LiquidityEvent] = None
+        if cur.ts - self._events[0].ts < window_seconds:
+            return None
+        cutoff = cur.ts - window_seconds
         for ev in self._events:
             if ev.ts >= cutoff:
-                oldest_in_window = ev
-                break
-        if oldest_in_window is None or oldest_in_window is self.current:
+                return None if ev is cur else ev
+        return None
+
+    def windowed_delta_pct(self, window_seconds: float) -> Optional[float]:
+        """ΔL_W as a percentage: the lower of the change against the two references.
+
+        See the module docstring. None when neither reference is there, or when
+        the ones that are there read zero.
+        """
+        cur = self.current
+        if cur is None:
             return None
-        base = oldest_in_window.liquidity_usd
-        if base <= 0:
-            return None
-        return (self.current.liquidity_usd / base - 1.0) * 100.0
+        changes = [
+            (cur.liquidity_usd / ref.liquidity_usd - 1.0) * 100.0
+            for ref in (self.reading_before(window_seconds), self.oldest_reading_inside(window_seconds))
+            if ref is not None and ref.liquidity_usd > 0
+        ]
+        return min(changes) if changes else None
 
     def window_covered(self, window_seconds: float) -> bool:
         """True iff the buffer holds at least `window_seconds` of history."""

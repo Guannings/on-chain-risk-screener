@@ -1,17 +1,32 @@
 """Deployer-history scoring for Solana token mints.
 
-Self-review item #11. The single highest-signal rug indicator on Solana
-is "the wallet that deployed this mint has deployed N tokens before,
-M% of which are now dead." This module assembles that signal.
+NOT WIRED INTO THE CLI. `scan --check-deployer` answers that it is switched
+off. Up to 0.7.2 the CLI branch that called this module tested a key the scan
+result did not have, so the scoring never ran for any token. It stays off
+because of what is still open below; the two changes made in 0.8.0 only stop
+it from naming a wallet it has no grounds to name.
+
+Open before this can be switched on:
+  * `recent_mints_for_deployer` takes any transaction whose log mentions
+    InitializeMint and reads the second account key as "the mint". A pool
+    creation initialises a pool-share mint, so a wallet that opens pools is
+    credited with mints that can never have a market, and each counts as dead.
+  * "Dead" (no pool, or under $1,000 of liquidity today) is where most tokens
+    end up, whoever made them. It is not evidence of a rug.
+  * RugCheck's report already names the creator and carries a risk called
+    "Creator history of rugged tokens", which `scan` shows among its flags.
+
+The idea: "the wallet that deployed this mint has deployed N tokens before,
+M% of which are now dead."
 
 The pipeline
 ------------
 1. `find_deployer(mint)` — walks the mint's signature history newest-
-   to-oldest, pages back, and grabs the fee-payer of the *oldest* tx
-   found. For freshly-launched tokens that fits in one RPC page; for
-   long-lived majors it may not be the literal deployer but the
-   oldest signer in our look-back window, which is still a useful
-   risk signal.
+   to-oldest, pages back, and takes the fee-payer of the *oldest* tx.
+   It returns a wallet only when the history was read to its beginning.
+   When the look-back window (5,000 signatures) ends first, the oldest
+   transaction reached is some later trade, and its fee-payer is a trader,
+   not the deployer: the answer is then None.
 
 2. `recent_mints_for_deployer(deployer)` — fetches recent signatures
    and inspects each tx's logs for `Program log: Instruction:
@@ -77,27 +92,32 @@ class DeployerReport:
 
 
 def _find_oldest_signature(address: str, max_pages: int = _MAX_DEPLOYER_PAGES) -> Optional[str]:
-    """Page back through signatures for an address; return the oldest sig string."""
+    """Page back through signatures for an address; return the first one ever, or None.
+
+    None when there is no history, when a page could not be fetched, or when
+    `max_pages` full pages were read and the history goes back further still:
+    the oldest signature reached is then not the first.
+    """
     before: Optional[str] = None
     last_sig: Optional[str] = None
     for _ in range(max_pages):
         try:
             page = get_signatures_for_address(address, limit=_PAGE_LIMIT, before=before)
         except SolanaRPCError:
-            break
+            return None
         if not page:
-            break
+            return last_sig          # the previous page ended exactly at the beginning
         last_sig = page[-1]["signature"]
         # No more — we got fewer than the page size.
         if len(page) < _PAGE_LIMIT:
-            break
+            return last_sig
         before = last_sig
-    return last_sig
+    return None
 
 
 def find_deployer(mint: str) -> Optional[str]:
-    """Return the fee-payer of the oldest known transaction for `mint`,
-    or None if we can't resolve it. Best-effort, never raises."""
+    """Return the fee-payer of the first transaction for `mint`, or None if the
+    first transaction could not be reached. Best-effort, never raises."""
     sig = _find_oldest_signature(mint)
     if sig is None:
         return None
@@ -166,7 +186,7 @@ def _is_mint_dead(mint: str) -> bool:
         return True
     try:
         return float(liq) < _DEAD_LIQUIDITY_USD
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return True
 
 
@@ -187,7 +207,10 @@ def score_deployer(
         return DeployerReport(
             deployer=None, prior_mints=[], dead_count=0, sampled_count=0,
             flag=None,
-            note="Could not resolve deployer (mint history exceeds look-back window).",
+            note=(
+                "Could not resolve deployer (the mint's history is longer than the "
+                "look-back window, or the RPC did not answer)."
+            ),
         )
     priors = [m for m in recent_mints_for_deployer(deployer) if m != (self_mint or mint)]
     priors = priors[:_MAX_PRIOR_MINTS]
@@ -213,10 +236,12 @@ def score_deployer(
 
     ratio = dead / sampled
     flag: Optional[str] = None
+    # "Dead" is what is measured (no pool, or under $1,000 of liquidity today).
+    # Whether anyone was rugged is not something this can tell.
     if ratio >= 0.75:
         flag = (
-            f"Deployer rugged {dead} of {sampled} prior tokens "
-            f"({ratio*100:.0f}%) — strong serial-rugger pattern."
+            f"Deployer's prior tokens: {dead} of {sampled} dead "
+            f"({ratio*100:.0f}%) — serial-launcher pattern."
         )
     elif ratio >= 0.5:
         flag = (

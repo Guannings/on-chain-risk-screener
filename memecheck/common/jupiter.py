@@ -68,7 +68,7 @@ def fetch_jupiter_quote(
         params["restrictIntermediateTokens"] = "true"
     url = "https://lite-api.jup.ag/swap/v1/quote?" + urlencode(params)
     data = get_json(url, timeout=10)
-    if "_error" in data:
+    if not isinstance(data, dict) or "_error" in data:
         return None
     try:
         out_amount = int(data.get("outAmount") or 0)
@@ -76,6 +76,8 @@ def fetch_jupiter_quote(
             return None
         # priceImpactPct in Jupiter's response is a decimal string like "0.00016".
         impact = float(data.get("priceImpactPct") or 0)
+        if impact != impact or impact in (float("inf"), float("-inf")):
+            return None
         return JupiterQuote(
             input_mint=str(data.get("inputMint") or input_mint),
             output_mint=str(data.get("outputMint") or output_mint),
@@ -85,7 +87,7 @@ def fetch_jupiter_quote(
             route_hops=len(data.get("routePlan") or []),
             raw=data,
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, AttributeError):
         return None
 
 

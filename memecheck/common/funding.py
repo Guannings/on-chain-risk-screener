@@ -25,7 +25,8 @@ Kraken's funding-rate format (verified empirically and per their docs):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from typing import Optional
 
 from memecheck.common.http import get_json
@@ -77,11 +78,12 @@ def fetch_kraken_funding(symbol: str) -> Optional[FundingRateResult]:
     """
     url = "https://futures.kraken.com/derivatives/api/v3/tickers"
     data = get_json(url)
-    if "_error" in data:
+    if not isinstance(data, dict) or "_error" in data:
         return None
     target = _kraken_perp_symbol(symbol)
-    for ticker in data.get("tickers", []) or []:
-        if ticker.get("symbol") != target:
+    tickers = data.get("tickers")
+    for ticker in tickers if isinstance(tickers, list) else []:
+        if not isinstance(ticker, dict) or ticker.get("symbol") != target:
             continue
         raw = ticker.get("fundingRate")
         raw_next = ticker.get("fundingRatePrediction")
@@ -91,9 +93,9 @@ def fetch_kraken_funding(symbol: str) -> Optional[FundingRateResult]:
         try:
             raw_f = float(raw)
             mark_f = float(mark)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
-        if mark_f <= 0:
+        if not (mark_f > 0 and mark_f != float("inf") and raw_f == raw_f and abs(raw_f) != float("inf")):
             return None
         # Normalise: absolute hourly USD/contract → relative percent per 8h.
         per_8h_pct = (raw_f / mark_f) * (8.0 / KRAKEN_RATE_PERIOD_HOURS) * 100.0
@@ -101,7 +103,7 @@ def fetch_kraken_funding(symbol: str) -> Optional[FundingRateResult]:
         if raw_next is not None:
             try:
                 per_8h_pct_next = (float(raw_next) / mark_f) * (8.0 / KRAKEN_RATE_PERIOD_HOURS) * 100.0
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 per_8h_pct_next = None
         return FundingRateResult(
             symbol=symbol.upper().lstrip("$"),
@@ -167,7 +169,7 @@ def fetch_hyperliquid_funding(symbol: str) -> Optional[FundingRateResult]:
             try:
                 raw_f = float(raw)
                 mark_f = float(mark) if mark is not None else None
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None
             # Hyperliquid's funding is already relative per hour. Convert
             # to per-8h percent: × 8 × 100.
@@ -217,7 +219,7 @@ def fetch_deribit_funding(symbol: str) -> Optional[FundingRateResult]:
     try:
         raw_f = float(raw)
         mark_f = float(mark) if mark is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     # Already per-8h decimal → percent is *100.
     per_8h_pct = raw_f * 100.0
@@ -273,14 +275,14 @@ def fetch_bitmex_funding(symbol: str) -> Optional[FundingRateResult]:
     try:
         raw_f = float(raw)
         mark_f = float(mark) if mark is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     per_8h_pct = raw_f * 100.0
     per_8h_pct_next: Optional[float] = None
     if raw_next is not None:
         try:
             per_8h_pct_next = float(raw_next) * 100.0
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             per_8h_pct_next = None
     return FundingRateResult(
         symbol=canon,
@@ -317,7 +319,17 @@ def fetch_funding_rate(symbol: str) -> Optional[FundingRateResult]:
     module = _sys.modules[__name__]
     for name in _SOURCE_NAMES:
         fetcher = getattr(module, name)
-        result = fetcher(symbol)
-        if result is not None:
-            return result
+        try:
+            result = fetcher(symbol)
+        except Exception:  # noqa: BLE001 — an answer in a shape nobody planned for: try the next source
+            result = None
+        if result is None or not math.isfinite(result.rate_per_8h_pct):
+            continue                    # "nan" and "1e999" parse as floats and are not a rate
+        # The optional figures are dropped, not trusted, when they are not finite numbers.
+        tidy = {
+            name: None
+            for name in ("mark_price", "rate_per_8h_pct_next")
+            if getattr(result, name) is not None and not math.isfinite(getattr(result, name))
+        }
+        return replace(result, **tidy) if tidy else result
     return None

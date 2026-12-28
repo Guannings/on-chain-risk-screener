@@ -15,19 +15,25 @@ perpetual contracts:
 Returns the same (flags, notes, metrics) shape as the DEX scanners so
 the downstream verdict + format helpers are consistent across the two
 sides of the repo.
+
+As on the DEX side, a check whose figure is not in the ticker has not run:
+it is listed in `metrics["not_checked"]`, and a screen with no flags and
+anything in that list ends INCOMPLETE (exit code 3), not clean. Up to 0.7.2
+an empty ticker gave "No automatic red flags".
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
 
+from memecheck.common.format import measure
 from memecheck.common.funding import _kraken_perp_symbol
 from memecheck.common.http import get_json
 
 
 # ----------------------------- thresholds --------------------------------
 
-EXTREME_FUNDING_PER_8H_PCT: float = 0.05     # 0.05% per 8h ≈ 55% APY → extreme
+EXTREME_FUNDING_PER_8H_PCT: float = 0.05     # 0.05% per 8h ≈ 55% a year before compounding → extreme
 ELEVATED_FUNDING_PER_8H_PCT: float = 0.02    # noteworthy but not extreme
 BASIS_BLOWOUT_PCT: float = 0.50              # mark vs index > 0.5%
 THIN_VOLUME_USD: float = 1_000_000           # < $1M / 24h = thin book
@@ -44,11 +50,12 @@ def fetch_cex_ticker(symbol: str) -> Optional[dict[str, Any]]:
     """Pull the full Kraken Futures ticker for a symbol. None if not listed."""
     url = "https://futures.kraken.com/derivatives/api/v3/tickers"
     data = get_json(url)
-    if "_error" in data:
+    if not isinstance(data, dict) or "_error" in data:
         return None
     target = _kraken_perp_symbol(symbol)
-    for ticker in data.get("tickers", []) or []:
-        if ticker.get("symbol") == target:
+    tickers = data.get("tickers")
+    for ticker in tickers if isinstance(tickers, list) else []:
+        if isinstance(ticker, dict) and ticker.get("symbol") == target:
             return ticker
     return None
 
@@ -56,14 +63,21 @@ def fetch_cex_ticker(symbol: str) -> Optional[dict[str, Any]]:
 # ----------------------------- analyser ----------------------------------
 
 
+# No price, rate or volume is anywhere near this. A figure beyond it is held at
+# it: large enough for every comparison here to go the way it would with the real
+# value, small enough to print on one line.
+_CAP: float = 1e15
+
+
 def _f(x: Any) -> Optional[float]:
-    """Safe float conversion. None on failure."""
-    if x is None:
-        return None
-    try:
-        return float(x)
-    except (TypeError, ValueError):
-        return None
+    """A figure from the ticker, or one derived from them.
+
+    None when it is missing or not a number. A value too large to hold ("1e999")
+    is read as a huge one, so it still raises the flag a huge value raises, as it
+    did up to 0.7.2.
+    """
+    value = measure(x)
+    return None if value is None else max(-_CAP, min(_CAP, value))
 
 
 def analyze_cex_perp(
@@ -96,17 +110,17 @@ def analyze_cex_perp(
     funding_8h_pct: Optional[float] = None
     funding_8h_pred_pct: Optional[float] = None
     if raw_funding is not None and mark and mark > 0:
-        funding_8h_pct = (raw_funding / mark) * 8 * 100
+        funding_8h_pct = _f((raw_funding / mark) * 8 * 100)
     if raw_funding_pred is not None and mark and mark > 0:
-        funding_8h_pred_pct = (raw_funding_pred / mark) * 8 * 100
+        funding_8h_pred_pct = _f((raw_funding_pred / mark) * 8 * 100)
 
-    vol_usd = (vol24h * mark) if (vol24h is not None and mark) else None
-    oi_usd = (oi * mark) if (oi is not None and mark) else None
+    vol_usd = _f(vol24h * mark) if (vol24h is not None and mark) else None
+    oi_usd = _f(oi * mark) if (oi is not None and mark) else None
     spread_bps = (
-        ((ask - bid) / mark * 10_000) if (bid and ask and mark and mark > 0) else None
+        _f((ask - bid) / mark * 10_000) if (bid and ask and mark and mark > 0) else None
     )
     basis_pct = (
-        ((mark - index) / index * 100) if (mark and index and index > 0) else None
+        _f((mark - index) / index * 100) if (mark and index and index > 0) else None
     )
 
     metrics: dict[str, Any] = {
@@ -127,9 +141,24 @@ def analyze_cex_perp(
         "low_24h": low24h,
         "funding_per_8h_pct": funding_8h_pct,
         "funding_per_8h_pct_predicted": funding_8h_pred_pct,
-        "funding_apy_pct": (funding_8h_pct * 3 * 365) if funding_8h_pct is not None else None,
+        # the rate per 8 hours times 3 times 365: a yearly figure without compounding
+        "funding_apy_pct": _f(funding_8h_pct * 3 * 365) if funding_8h_pct is not None else None,
         "basis_pct": basis_pct,
     }
+    # The checks that have no figure to run on. Each raises no flag, so each has to
+    # be named: a ticker with a mark price and nothing else must not read as clean.
+    not_checked: list[str] = []
+    if funding_8h_pct is None:
+        not_checked.append("funding rate (not in the ticker)")
+    if basis_pct is None:
+        not_checked.append("basis (mark or index price not in the ticker)")
+    if vol_usd is None:
+        not_checked.append("24h volume (not in the ticker)")
+    if spread_bps is None:
+        not_checked.append("bid-ask spread (bid or ask missing or zero in the ticker)")
+    if change24h is None:
+        not_checked.append("24h move (not in the ticker)")
+    metrics["not_checked"] = not_checked
 
     # ----- notes header -------------------------------------------------
     notes.append(f"Symbol: {symbol}")
@@ -145,9 +174,9 @@ def analyze_cex_perp(
 
     # ----- funding ------------------------------------------------------
     if funding_8h_pct is not None:
-        apy = funding_8h_pct * 3 * 365
+        apy = _f(funding_8h_pct * 3 * 365) or 0.0
         notes.append(
-            f"Funding {funding_8h_pct:+.4f}% per 8h  ({apy:+.1f}% APY annualised)"
+            f"Funding {funding_8h_pct:+.4f}% per 8h  ({apy:+.1f}% a year, not compounded)"
         )
         if funding_8h_pred_pct is not None:
             notes.append(f"Next-cycle prediction: {funding_8h_pred_pct:+.4f}% per 8h")
@@ -155,7 +184,7 @@ def analyze_cex_perp(
         if abs(funding_8h_pct) >= EXTREME_FUNDING_PER_8H_PCT:
             flags.append(
                 f"Funding extreme: {funding_8h_pct:+.3f}% per 8h "
-                f"({apy:+.0f}% APY). Positioning is crowded — mean-reversion risk."
+                f"({apy:+.0f}% a year, not compounded). Positioning is crowded — mean-reversion risk."
             )
         elif abs(funding_8h_pct) >= ELEVATED_FUNDING_PER_8H_PCT:
             notes.append(
@@ -236,18 +265,27 @@ def analyze_cex_perp(
 # ----------------------------- verdict -----------------------------------
 
 
-def make_cex_verdict(flags: list[str]) -> str:
-    if not flags:
-        return (
-            "No automatic red flags — but 'no flags' != 'wise entry'. "
-            "Your edge still has to come from somewhere."
-        )
+def make_cex_verdict(flags: list[str], not_checked: Optional[list[str]] = None) -> str:
+    """The verdict line. Clean needs every check to have had its figure."""
     if len(flags) >= CEX_HARD_PASS_FLAG_COUNT:
         return "HARD PASS"
-    return "RISKY — proceed only with money already written off"
+    if flags:
+        return "RISKY — proceed only with money already written off"
+    if not_checked:
+        n = len(not_checked)
+        return (
+            f"INCOMPLETE — no red flags in what could be checked, but {n} "
+            f"check{'s' if n != 1 else ''} did not run. Not a clean result."
+        )
+    return (
+        "No automatic red flags — but 'no flags' != 'wise entry'. "
+        "Your edge still has to come from somewhere."
+    )
 
 
 def exit_code_for_cex(verdict: str) -> int:
     if verdict.startswith("HARD PASS") or verdict.startswith("RISKY"):
         return 1
+    if verdict.startswith("INCOMPLETE"):
+        return 3
     return 0
