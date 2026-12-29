@@ -53,14 +53,21 @@ def normalise_chain(name: Optional[str]) -> Optional[str]:
     return CHAIN_ALIASES.get(key, key)
 
 
-def _liq_of(p: dict[str, Any]) -> float:
-    """The pool's reported dollar liquidity, 0 when it reports none (or junk).
+def _liq_of(p: dict[str, Any]) -> Any:
+    """The pool's reported dollar liquidity as given, 0 when it reports none (or junk).
 
-    Read with `raw_measure` before limiting values: the pools are put in order by
-    this figure, and the order decides which chain a token is scanned on. A
-    figure of 1e999 or `true` has to place a pool where it placed it in 0.7.2.
+    The pools are put in order by this figure, and the order decides which chain a
+    token is scanned on. So the figure is the one 0.7.2 sorted on, untouched when it
+    is a number: a whole number stays whole (9007199254740993 is above
+    9007199254740992.0, though as floats they tie), infinity stays above any whole
+    number, `true` is 1, and not-a-number stays what it is, so that the sort does
+    with it what it did in 0.7.2 (read as zero, that pool would go last). Text
+    that holds a number is read; anything else is 0.
     """
-    return raw_measure(obj(p.get("liquidity")).get("usd")) or 0.0
+    figure = obj(p.get("liquidity")).get("usd")
+    if isinstance(figure, (int, float)):
+        return figure or 0
+    return raw_measure(figure) or 0.0
 
 
 def _chain_of(p: dict[str, Any]) -> str:

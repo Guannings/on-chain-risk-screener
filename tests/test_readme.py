@@ -279,7 +279,35 @@ def test_the_watch_rules_table_is_the_decision_config() -> None:
     assert "the oldest reading inside the last `W` seconds, the only one 0.7.2 used" in flat(text)
     assert RESUME_AFTER == 3 and "The all-clear goes out once three readings have arrived in a row" in flat(text)
     assert "takes its baseline `L_0` from the first reading that has liquidity in it" in flat(text)
-    assert "A channel that fails to deliver gets a background retry on the first poll at least 5 seconds" in flat(text)
+    # which polls are readings
+    from memecheck.monitor.source import _event_from_pair
+    from tests.test_monitor_gaps import POOL, ds_pair
+
+    assert _event_from_pair(ds_pair(), POOL).liquidity_usd == 2000.0
+    for not_a_pool in (ds_pair(priceUsd="-0.5"), ds_pair(priceNative="1e999"), ds_pair(priceUsd="nan"),
+                       ds_pair(priceUsd="1e999"), ds_pair(priceNative="0")):
+        assert _event_from_pair(not_a_pool, POOL) is None, not_a_pool
+    for odd_reserve in (-10.0, float("inf"), "-0.5", "0", float("nan")):
+        passed_over = _event_from_pair(ds_pair(liquidity={"usd": 2000.0, "base": 2000.0, "quote": odd_reserve}), POOL)
+        assert (passed_over.liquidity_usd, passed_over.quote_reserve) == (pytest.approx(2000.0), pytest.approx(10.0)), odd_reserve
+    assert _event_from_pair(ds_pair(liquidity={"base": 2000.0, "quote": -10.0}), POOL) is None     # nothing left to read
+    assert "**A poll is a reading only if its figures can be a pool's.**" in text
+    assert "A reserve that is not a positive, finite number is passed over for the pool's dollar liquidity" in flat(text)
+    # a channel that failed is tried again on the very next poll, and one try at a time
+    from memecheck.monitor.action.alert import AlertGate, DispatchResult
+    from memecheck.monitor.decision import ACTION_EXECUTE, KIND_CRITICAL_FLOOR, Decision
+
+    gate, floor = AlertGate(repeat_seconds=300.0), Decision(ACTION_EXECUTE, "r", {}, KIND_CRITICAL_FLOOR)
+    failed = [DispatchResult("push", False, "")]
+    assert gate.should_send(floor, 0.0) is True and gate.should_send(floor, 5.0) is False
+    gate.delivered(floor, failed)
+    on_its_way = gate.take_retry(floor)
+    assert on_its_way is not None and gate.take_retry(floor) is None
+    gate.delivered(floor, failed, on_its_way)
+    assert gate.take_retry(floor) is not None
+    assert ("A channel that fails to deliver is tried again on every poll on which the alert still holds, which is "
+            "when 0.7.2 sent it too") in flat(text)
+    assert "while one try is still waiting for its answer no second one is started" in flat(text)
     # 75% off the price halves the quote side of a constant-product pool: sqrt(0.25) = 0.5
     assert 0.25 ** 0.5 == 0.5 and "a 75% sell-off halves it" in flat(text)
 
@@ -655,11 +683,37 @@ def test_how_an_answer_that_is_not_what_it_should_be_is_read() -> None:
     from memecheck.common.analyzers import _BEYOND_ANY_MARKET
     from memecheck.common.format import total
 
-    assert total([10 ** 400, -(10 ** 400), 7]) == 7.0
-    assert "counts of plus and minus 10^400 in two pools cancel and leave the real ones" in text
-    assert _BEYOND_ANY_MARKET == 1e15 and "A dollar figure of 10^15 or more is not one any market has" in text
-    odd = pool(liquidity={"usd": 1e15})
-    assert any("not one a market has" in item for item in analyze_dexscreener(odd, [odd])[2]["not_checked"])
+    assert total([10 ** 400, -(10 ** 400), 7]) == 7
+    assert "Whole numbers stay whole, so counts of plus and minus 10^400 in two pools cancel and leave the real ones" in text
+    # a liquidity that is not a number: the pools in the order 0.7.2's sort key gave
+    from memecheck.common.sources import _liq_of
+
+    def key_of_0_7_2(p: dict) -> object:
+        return (p.get("liquidity") or {}).get("usd", 0) or 0
+
+    nan = float("nan")
+    for figures in ([nan, 5.0], [1.0, nan, 2.0, 3.0], [3.0, nan, 5.0], [nan, 1.0, 2.0], [2.0, 9.0, nan, 4.0, nan, 7.0]):
+        listed = [pool(liquidity={"usd": figure}, pairAddress=f"pool{k}") for k, figure in enumerate(figures)]
+        order = [p["pairAddress"] for p in sorted(listed, key=_liq_of, reverse=True)]
+        assert order == [p["pairAddress"] for p in sorted(listed, key=key_of_0_7_2, reverse=True)], figures
+    as_zero = sorted([pool(liquidity={"usd": nan}, pairAddress="first"), pool(liquidity={"usd": 5.0}, pairAddress="second")],
+                     key=lambda p: _liq_of(p) if _liq_of(p) == _liq_of(p) else 0.0, reverse=True)
+    assert [p["pairAddress"] for p in as_zero] == ["second", "first"]          # what reading it as zero did
+    assert ("A liquidity that is not a number is left as it is, so the pools come out in the order 0.7.2 put them "
+            "in; read as zero it would send that pool to the end") in text
+    # a dollar figure beyond any market, in any of the four fields, above or below zero
+    assert _BEYOND_ANY_MARKET == 1e15
+    assert ("A liquidity, volume, market-cap or fully-diluted figure of 10^15 dollars or more, above or below zero, "
+            "is not one any market has") in text
+    assert "so a scan in which a pool reports one does not come out clean" in text
+    for field in ({"liquidity": {"usd": 1e15}}, {"liquidity": {"usd": -1e15}}, {"volume": {"h24": 1e15}},
+                  {"marketCap": -2e15}, {"fdv": 1e16}):
+        odd = pool(**field)
+        open_checks = analyze_dexscreener(odd, [odd, pool()])[2]["not_checked"]
+        assert any("not one a market has" in item for item in open_checks), field
+        assert verdict_mod.make_verdict([], None, open_checks).startswith("INCOMPLETE"), field
+    fine = pool(liquidity={"usd": 9.9e14})
+    assert not any("not one a market has" in item for item in analyze_dexscreener(fine, [fine])[2]["not_checked"])
 
 
 def test_the_named_kraken_schedules_against_the_default_ones() -> None:

@@ -36,7 +36,8 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from memecheck.common.format import (
-    booleans_as_figures, fmt_num, fmt_usd, measure, number, obj, pct, raw_measure, raw_number, total,
+    as_float, booleans_as_figures, exceeds, fmt_num, fmt_usd, measure, number, obj, pct, raw_measure,
+    raw_number, total,
 )
 from memecheck.common.sources import _liq_of  # noqa: F401 — re-exported for older imports
 from memecheck.common.verdict import (
@@ -140,9 +141,11 @@ def _market(
     # A figure no pool reports is unknown (None). A figure reported as zero is zero:
     # a drained pool has $0 of liquidity, which is the thinnest there is.
     liq_reported = _reported(pairs, "liquidity", "usd")
-    raw_liq = total(liq_reported) if liq_reported else None
     vol_reported = _reported(pairs, "volume", "h24")
-    raw_vol = total(vol_reported) if vol_reported else None
+    # The totals as 0.7.2's arithmetic gave them (see `total`); floats of them for
+    # the ratios and for showing.
+    raw_liq = as_float(total(liq_reported)) if liq_reported else None
+    raw_vol = as_float(total(vol_reported)) if vol_reported else None
     # Each side is summed over every pool that gives it, as it always was. A pool
     # that gives its sells and no readable buys therefore adds to the sells only:
     # the count that cannot be read is not assumed to balance the one that can.
@@ -151,11 +154,13 @@ def _market(
     one_sided = sum(1 for b, s in counted if b is None or s is None)
     buys_read = total(b for b, _s in counted if b is not None)
     sells_read = total(s for _b, s in counted if s is not None)
-    # Compare the sums as read. Limit only the whole counts shown in the report.
-    buys, sells = int(measure(buys_read) or 0), int(measure(sells_read) or 0)
-    if number(buys_read) is None or number(sells_read) is None:
+    # The sums are compared as read (whole numbers exactly). Only the counts shown
+    # in the report are limited and cut to whole numbers.
+    buys, sells = int(measure(as_float(buys_read)) or 0), int(measure(as_float(sells_read)) or 0)
+    if number(as_float(buys_read)) is None or number(as_float(sells_read)) is None:
         not_checked.append("buy/sell balance (non-finite transaction count)")
     # market cap is token-level: take it from the deepest pool that reports one
+    caps_reported = [raw_measure(p.get(key)) for p in pairs for key in ("marketCap", "fdv")]
     raw_cap = next(
         (m for m in (raw_measure(p.get("marketCap")) or raw_measure(p.get("fdv")) for p in pairs) if m),
         None,
@@ -166,10 +171,13 @@ def _market(
     vol_liq = measure(raw_vol / raw_liq) if raw_liq and raw_vol is not None else None
     # A dollar figure beyond any market (10**400, 1e999) still takes part in the
     # comparisons above and below, as it did in 0.7.2, where it made a pool look
-    # bottomless. It is not a figure a check can be said to have run on.
-    for what, raw in (("liquidity size", raw_liq), ("market cap", raw_cap), ("24h volume", raw_vol)):
-        if raw is not None and raw == raw and abs(raw) >= _BEYOND_ANY_MARKET:
-            not_checked.append(f"{what} (the figure reported is not one a market has)")
+    # bottomless. It is not a figure a check can be said to have run on. Every
+    # figure a pool reports is looked at, not only the totals: plus and minus
+    # 1e999 in two pools add up to nothing readable, and are still two such figures.
+    for what, figures in (("liquidity size", liq_reported), ("market cap", caps_reported),
+                          ("24h volume", vol_reported)):
+        if any(f is not None and abs(as_float(f)) >= _BEYOND_ANY_MARKET for f in figures):
+            not_checked.append(f"{what} (a figure reported is not one a market has)")
     if liq and mcap and mcap > 0 and liq_mc is None:
         not_checked.append("liquidity against market cap (indeterminate ratio)")
     if liq and vol24 is not None and vol_liq is None:
@@ -276,7 +284,7 @@ def _market(
         if buys_read or sells_read:
             notes.append(f"24h txns: {fmt_num(buys, 'd')} buys / {fmt_num(sells, 'd')} sells")
             # compared as read: 15.9 sells against 10 buys is over the ratio, 15 is not
-            pressure = sells_read > buys_read * SELL_PRESSURE_RATIO
+            pressure = exceeds(sells_read, buys_read, SELL_PRESSURE_RATIO)
             if pressure:
                 flags.append("Sells heavily outpacing buys — distribution underway.")
         if one_sided and not pressure:

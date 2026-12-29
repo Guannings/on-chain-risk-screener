@@ -14,15 +14,32 @@ a process of its own, and compares:
   * scans: thousands of DexScreener, RugCheck and honeypot.is answers, most of
     them with one or more fields replaced by something that does not belong
     there (text for a number, true, NaN, 1e999, a list, nothing);
+  * the pool a scan is made on: lists of pools on one to three chains with odd
+    liquidity figures, through each version's own sorting and choice of chain;
+  * `prep`: the same answers with a plan asked for next to them, the numbers of
+    the plan sometimes ones no plan can be made of;
   * the monitor's rules: liquidity tapes at real poll timing (steps down,
-    bleeds, bumps, gaps in the readings), tick by tick.
+    bleeds, bumps, gaps in the readings), tick by tick;
+  * alert delivery: the same tapes with a channel that is down for part of the
+    run, and the tick on which that channel first gets each alert;
+  * `cex-watch`: sequences of exchange tickers with odd figures, poll by poll;
+  * `cex-prep`: tickers that raise any number of the screen's flags, with a plan
+    asked for next to them.
 
 It exits 1 if a scan that 0.7.2 called HONEYPOT, HARD PASS or RISKY comes out
-lower now, or with fewer flags, or if on any tick the rules say less than they
-did. Where 0.7.2 ended in a traceback there was no verdict to compare with;
-those cases are counted and shown, not failed.
+lower now, or with fewer flags (in `scan`, in `prep` or in `cex-prep`), if
+another pool is scanned, if on any tick or poll the rules say less than they
+did, or if a channel gets an alert later than it did or not at all. Where 0.7.2 ended in a
+traceback there was no result to compare with; those cases are counted and
+shown, not failed.
+
+Not compared: how `watch` reads a pool poll. There the two versions differ on
+purpose: a poll whose figures cannot be a pool's (a negative price, an infinite
+one) is not a reading here (it is logged as failed, and three in a row raise an
+alert), where 0.7.2 computed with it.
 
 Nothing here touches the network: the sources are replaced and sockets refused.
+The journal `prep` writes goes to a folder that is deleted afterwards.
 """
 
 from __future__ import annotations
@@ -33,9 +50,11 @@ import contextlib
 import copy
 import io
 import json
+import os
 import random
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -200,6 +219,96 @@ def scan_case(seed: str, i: int) -> dict[str, Any]:
             "buy": rng.choice([None, None, 50.0, 500.0, 20000.0]), "jupiter": jupiter}
 
 
+# ----------------------------- pool lists ------------------------------------
+
+# What the figure the pools are put in order by can hold and still be compared
+# by 0.7.2 (text or a list there ended its sort in a traceback).
+ORDER_JUNK: list[Any] = [
+    NAN, INF, -INF, 10 ** 400, -(10 ** 400), True, False, 0, 0.0, None, -1, 5, 1e30, -1e30,
+    2 ** 53, 2 ** 53 + 1, float(2 ** 53), 9007199254740993, 1e308, "x", [1],
+]
+
+
+def pools_case(seed: str, i: int) -> list[dict[str, Any]]:
+    """Pools of one token on one to three chains, in the order a source might list them."""
+    rng = random.Random(f"{seed}:pools:{i}")
+    chains = rng.choice([["ethereum"], ["ethereum", "bsc"], ["ethereum", "bsc", "base"], ["solana"]])
+    pairs = []
+    for k in range(rng.choice([2, 3, 5])):
+        pair = _dex_pair(rng, rng.choice(chains))
+        pair["pairAddress"] = f"pool{k}"
+        pairs.append(pair)
+    for _ in range(rng.choice([0, 1, 1, 2, 3])):
+        pair = rng.choice(pairs)
+        if rng.random() < 0.9:
+            pair["liquidity"] = {"usd": rng.choice(ORDER_JUNK)}
+        else:
+            pair["liquidity"] = rng.choice([None, {}, {"usd": None}])
+    return pairs
+
+
+# ----------------------------- prep inputs -----------------------------------
+
+
+def prep_numbers(seed: str, i: int) -> dict[str, Any]:
+    """The account, risk, entry, stop, leverage and funding typed next to the token.
+
+    Most runs give no leverage and no funding, which is a plain `prep`: 0.7.2 then
+    planned with whatever leverage fitted, this version plans a spot purchase and
+    has no plan when the purchase would be larger than the account.
+    """
+    rng = random.Random(f"{seed}:prep:{i}")
+    entry = rng.choice([1.0, 0.5, 2.0, 100.0])
+    # how far under the entry the stop is, as a share of it (above it when negative)
+    away = rng.choice([0.001, 0.001, 0.01, 0.05, 0.2, -0.05, -0.2])
+    numbers: dict[str, Any] = {
+        "account": rng.choice([1000.0, 50.0, 250_000.0]), "risk": rng.choice([1.0, 0.5, 5.0, 100.0]),
+        "entry": entry, "stop": entry * (1 - away), "leverage": rng.choice([None, None, None, 3.0, 20.0]),
+        "funding": rng.choice([None, None, None, 0.01]),
+    }
+    if rng.random() < 0.15:
+        numbers[rng.choice(["account", "risk", "entry", "stop", "leverage"])] = rng.choice(
+            [NAN, INF, -1.0, 0.0, 1e308, -3.0, 1e-320])
+    return numbers
+
+
+# ----------------------------- exchange tickers -------------------------------
+
+TICKER = {"symbol": "PF_XRPUSD", "markPrice": 2.0, "indexPrice": 2.0, "fundingRate": 0.0, "fundingRatePrediction": 0.0,
+          "openInterest": 1_000_000.0, "vol24h": 1_000_000.0, "bid": 1.999, "ask": 2.001, "change24h": 1.0}
+TICKER_JUNK: list[Any] = [
+    None, True, False, 0, 1, -1, 5, "x", "12.5", "", [], {}, [1], NAN, INF, -INF, 1e30, -1e30, "1e999", "-1e999",
+    "true", "nan", "0", 0.0, 99.9, 1e-9, 1e308, 1e-320,
+]
+
+
+def ticker_case(seed: str, i: int) -> list[dict[str, Any]]:
+    """Three polls of one contract; in one or two of them a field holds what it should not."""
+    rng = random.Random(f"{seed}:ticker:{i}")
+    polls = [dict(TICKER) for _ in range(3)]
+    if rng.random() < 0.3:                      # a real move as well, so that there is something to lose
+        polls[2]["openInterest"] = rng.choice([700_000.0, 850_000.0])
+        polls[rng.randrange(3)]["fundingRate"] = rng.choice([0.0002, -0.0004, 0.00005])
+    fields = [key for key in TICKER if key != "symbol"]
+    for _ in range(rng.choice([1, 1, 2, 3])):
+        polls[rng.randrange(3)][rng.choice(fields)] = rng.choice(TICKER_JUNK)
+    return polls
+
+
+def cex_prep_ticker(seed: str, i: int) -> dict[str, Any]:
+    """A ticker for `cex-prep`: any of the screen's figures at a level that raises its flag."""
+    rng = random.Random(f"{seed}:cexprep:{i}")
+    ticker = dict(TICKER)
+    for field, flagged in (("fundingRate", 0.002), ("indexPrice", 1.9), ("vol24h", 100.0), ("ask", 2.05),
+                           ("change24h", 25.0)):
+        if rng.random() < 0.5:
+            ticker[field] = flagged
+    fields = [key for key in TICKER if key != "symbol"]
+    for _ in range(rng.choice([0, 0, 1, 2])):
+        ticker[rng.choice(fields)] = rng.choice(TICKER_JUNK)
+    return ticker
+
+
 # ----------------------------- monitor inputs --------------------------------
 
 
@@ -246,6 +355,14 @@ def tape(seed: str, i: int) -> tuple[str, list[tuple[float, float]]]:
 
 
 # ----------------------------- one version, in its own process ---------------
+
+
+def outage_case(seed: str, i: int) -> tuple[list[tuple[float, float]], int, int]:
+    """A tape, and the polls (from which one, for how many) on which a push channel is down."""
+    rng = random.Random(f"{seed}:outage:{i}")
+    _kind, readings = tape(seed, i)
+    start = rng.randrange(len(readings))
+    return readings, start, rng.choice([1, 2, 3, 4, 5, 8, 13, 20, 60])
 
 
 def _refuse_network() -> None:
@@ -296,6 +413,160 @@ def _work_scans(seed: str, n: int) -> None:
         print(json.dumps(record))
 
 
+def _work_pools(seed: str, n: int) -> None:
+    from memecheck.common import sources
+
+    current: dict[str, Any] = {}
+    setattr(sources, "get_json", lambda url, timeout=15: {"pairs": current["pairs"]})
+    for i in range(n):
+        current["pairs"] = copy.deepcopy(pools_case(seed, i))
+        record: dict[str, Any] = {"i": i}
+        try:
+            primary, same_chain, error = sources.fetch_dexscreener(EVM, None)
+            if primary is None:
+                record.update(error=str(error)[:40])
+            else:
+                record.update(first=primary.get("pairAddress"), chain=str(primary.get("chainId")),
+                              order=[pair.get("pairAddress") for pair in same_chain])
+        except Exception as e:  # noqa: BLE001
+            record.update(crash=type(e).__name__)
+        print(json.dumps(record))
+
+
+def _work_preps(seed: str, n: int) -> None:
+    from datetime import datetime, timezone
+
+    from memecheck import cli
+    from memecheck.common import analyzers, jupiter
+    from memecheck.scanner import runner
+
+    moment = datetime.fromtimestamp(NOW_MS / 1000, timezone.utc)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return moment
+
+    current: dict[str, Any] = {}
+    setattr(analyzers, "datetime", Frozen)
+    setattr(runner, "fetch_dex_pairs", lambda addr, forced=None: current["dex"])
+    setattr(runner, "fetch_rugcheck", lambda addr: current["rug"])
+    setattr(runner, "fetch_honeypot", lambda addr, cid: current["hp"])
+    setattr(jupiter, "get_json", lambda url, timeout=10: current["jupiter"])
+    for i in range(n):
+        case = scan_case(seed, i)
+        current.update(case)
+        args = argparse.Namespace(cmd="prep", address=case["addr"], chain=None, symbol=None, hold_hours=24.0,
+                                  force=False, as_json=True, **prep_numbers(seed, i))
+        record: dict[str, Any] = {"i": i}
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
+                code = cli._run_prep(args)
+        except Exception as e:  # noqa: BLE001 — 0.7.2 raises on numbers it cannot plan with
+            record.update(crash=type(e).__name__)
+        else:
+            if printed.getvalue().strip():
+                payload = json.loads(printed.getvalue())
+                record.update(verdict=str(payload.get("verdict")), code=0, exit=code,
+                              flags=len((payload.get("scan") or {}).get("flags") or []))
+            else:
+                record.update(crash="no verdict printed", exit=code)
+        print(json.dumps(record))
+
+
+def _work_tickers(seed: str, n: int) -> None:
+    from memecheck.monitor import cex_runner, cex_source
+
+    setattr(cex_source, "fetch_cex_ticker", lambda symbol: dict(TICKER))
+    source = cex_source.CexPerpPollSource("XRP")
+    for i in range(n):
+        record: dict[str, Any] = {"i": i}
+        try:
+            state, said = cex_runner.CexState(), []
+            for ticker in ticker_case(seed, i):
+                event = source._event_from_ticker(ticker)
+                if event is None:
+                    said.append(0)              # no reading: both versions log it and go on
+                    continue
+                state.add(event)
+                said.append(1 if cex_runner._decide_cex(state).action == "ALERT" else 0)
+            record.update(said=said)
+        except Exception as e:  # noqa: BLE001
+            record.update(crash=type(e).__name__)
+        print(json.dumps(record))
+
+
+def _work_cex_preps(seed: str, n: int) -> None:
+    from memecheck import cli
+    from memecheck.common import cex_health, mmr_tiers
+
+    current: dict[str, Any] = {}
+    setattr(cex_health, "fetch_cex_ticker", lambda symbol: current["ticker"])
+    if hasattr(mmr_tiers, "fetch_kraken_schedule"):         # read live in this version: here the built-in copy
+        setattr(mmr_tiers, "fetch_kraken_schedule", lambda symbol: None)
+    for i in range(n):
+        current["ticker"] = cex_prep_ticker(seed, i)
+        numbers = {key: value for key, value in prep_numbers(seed, i).items() if key != "funding"}
+        args = argparse.Namespace(cmd="cex-prep", symbol="XRP", hold_hours=24.0, force=False, as_json=True, **numbers)
+        record: dict[str, Any] = {"i": i}
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
+                code = cli._run_cex_prep(args)
+        except Exception as e:  # noqa: BLE001 — 0.7.2 raises on numbers it cannot plan with
+            record.update(crash=type(e).__name__)
+        else:
+            if printed.getvalue().strip():
+                screen = json.loads(printed.getvalue()).get("cex_check") or {}
+                record.update(verdict=str(screen.get("verdict")), exit=code, flags=len(screen.get("flags") or []))
+            else:
+                record.update(crash="no verdict printed", exit=code)
+        print(json.dumps(record))
+
+
+def _work_outages(seed: str, n: int) -> None:
+    import asyncio
+
+    from memecheck.monitor import runner
+    from memecheck.monitor.action.alert import AlertChannel, AlertDispatcher, DispatchResult
+    from memecheck.monitor.decision import Decider
+    from memecheck.monitor.source import LiquidityEvent, LiquiditySource
+
+    severity = {"ALERT": 1, "EXECUTE": 2}
+
+    class Direct(AlertDispatcher):
+        """Sends in the caller's own thread, so that a whole tape can run without waiting."""
+
+        async def dispatch(self, decision: Any, event: Any, header: Any, only: Any = None) -> Any:
+            return [ch.send_sync(decision, event, header) for ch in self._channels
+                    if only is None or ch.name in only]
+
+    for i in range(n):
+        readings, down_from, down_for = outage_case(seed, i)
+        tick = [0]
+        got: list[list[int]] = []
+
+        class Push(AlertChannel):
+            name = "push"
+
+            def send_sync(self, decision: Any, event: Any, header: Any) -> Any:
+                up = not (down_from <= tick[0] < down_from + down_for)
+                if up and decision.action in severity:
+                    got.append([tick[0], severity[decision.action]])
+                return DispatchResult(channel="push", ok=up, detail="")
+
+        class Tape(LiquiditySource):
+            async def stream(self) -> Any:
+                for k, (ts, liq) in enumerate(readings):
+                    tick[0] = k
+                    yield LiquidityEvent(ts=ts, base_reserve=0.0, quote_reserve=0.0, quote_price_usd=1.0,
+                                         liquidity_usd=liq, price_usd=1.0, source="tape")
+
+        asyncio.run(runner.run_monitor(Tape(), decider=Decider(), alerts=Direct([Push()]), print_each_tick=False))
+        print(json.dumps({"i": i, "got": got}))
+
+
 def _work_tapes(seed: str, n: int) -> None:
     from memecheck.monitor.decision import Decider
     from memecheck.monitor.source import LiquidityEvent
@@ -313,12 +584,18 @@ def _work_tapes(seed: str, n: int) -> None:
         print(json.dumps({"i": i, "kind": kind, "said": said}))
 
 
+WORKERS = {"scans": _work_scans, "pools": _work_pools, "preps": _work_preps, "tapes": _work_tapes,
+           "outages": _work_outages, "tickers": _work_tickers, "cex-preps": _work_cex_preps}
+
+
 def _run_version(root: Path, what: str, seed: str, n: int) -> list[dict[str, Any]]:
-    done = subprocess.run(
-        [sys.executable, "-I", str(Path(__file__).resolve()), "--worker", what, "--root", str(root),
-         "--seed", seed, "--n", str(n)],
-        capture_output=True, text=True,
-    )
+    # `prep` keeps a journal under the home folder. The run gets a home of its own.
+    with tempfile.TemporaryDirectory() as home:
+        done = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).resolve()), "--worker", what, "--root", str(root),
+             "--seed", seed, "--n", str(n)],
+            capture_output=True, text=True, env={**os.environ, "HOME": home, "USERPROFILE": home},
+        )
     if done.returncode != 0:
         raise SystemExit(f"the run of {root} failed:\n{done.stderr[-2000:]}")
     records = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
@@ -432,16 +709,157 @@ def compare_tapes(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> int:
     return lower + sum(counts.get("LATER NOW", 0) + counts.get("NEVER NOW", 0) for counts in tally.values())
 
 
+def compare_pools(old: list[dict[str, Any]], new: list[dict[str, Any]], seed: str, show: int) -> int:
+    same = no_prior = 0
+    different: list[int] = []
+    for o, n in _paired(old, new, "pool list"):
+        if "crash" in o or "error" in o:
+            no_prior += 1
+        elif (o["first"], o["chain"], o["order"]) == (n.get("first"), n.get("chain"), n.get("order")):
+            same += 1
+        else:
+            different.append(o["i"])
+    print(f"\nPOOLS: {len(old)} lists of pools, through each version's own sorting and choice of chain.")
+    print(f"  same pool first, same chain, same order: {same}; 0.7.2 ended in a traceback: {no_prior} "
+          f"(no prior choice to compare); ANOTHER POOL OR ORDER NOW: {len(different)}")
+    for i in different[:show]:
+        figures = [(pair.get("chainId"), pair.get("liquidity")) for pair in pools_case(seed, i)]
+        print(f"    case {i}: {figures!r:.150} | 0.7.2: {old[i].get('order')} | now: "
+              f"{new[i].get('order', new[i].get('crash', new[i].get('error')))}")
+    return len(different)
+
+
+def compare_preps(old: list[dict[str, Any]], new: list[dict[str, Any]], seed: str, show: int) -> int:
+    held = no_prior = 0
+    lost: dict[str, list[int]] = collections.defaultdict(list)
+    for o, n in _paired(old, new, "prep"):
+        if "crash" in o:
+            no_prior += 1
+            continue
+        was, now = verdict_class(o), verdict_class(n)
+        if now == "traceback":
+            lost[f"{was} -> {n['crash']}"].append(o["i"])
+        elif RANK[now] < RANK[was] or (was == "HONEYPOT" and now != "HONEYPOT"):
+            lost[f"{was} -> {now}"].append(o["i"])
+        elif n["flags"] < o["flags"]:
+            lost["fewer flags"].append(o["i"])
+        elif was in ("HONEYPOT", "HARD PASS") and o["exit"] == 2 and n["exit"] != 2:
+            lost[f"{was}: exit code {n['exit']} for 2"].append(o["i"])
+        else:
+            held += 1
+    failures = sum(len(cases) for cases in lost.values())
+    print(f"\nPREP: {len(old)} runs, the scan answers above with a plan asked for next to them.")
+    print(f"  the scan's verdict and flags as before or stronger, a refusal still exit code 2: {held}; "
+          f"0.7.2 ended in a traceback: {no_prior} (no prior verdict to compare); LESS NOW: {failures}")
+    for what, cases in sorted(lost.items()):
+        print(f"  LESS NOW ({what}): {len(cases)} runs")
+        for i in cases[:show]:
+            print(f"    case {i} numbers {prep_numbers(seed, i)} | 0.7.2: {old[i].get('verdict')!s:.24} "
+                  f"{old[i].get('flags')} flags exit {old[i].get('exit')} | now: "
+                  f"{new[i].get('verdict', new[i].get('crash'))!s:.24} {new[i].get('flags')} flags exit {new[i].get('exit')}")
+    return failures
+
+
+def compare_tickers(old: list[dict[str, Any]], new: list[dict[str, Any]], seed: str, show: int) -> int:
+    polls = alerted = still = no_prior = 0
+    lower: list[int] = []
+    for o, n in _paired(old, new, "ticker sequence"):
+        if "crash" in o:
+            no_prior += 1
+            continue
+        if "crash" in n or len(n["said"]) != len(o["said"]):
+            lower.append(o["i"])
+            continue
+        for was, now in zip(o["said"], n["said"]):
+            polls += 1
+            alerted += was
+            still += was and now
+        if any(now < was for was, now in zip(o["said"], n["said"])):
+            lower.append(o["i"])
+    print(f"\nEXCHANGE WATCH: {len(old)} sequences of three tickers, {polls} polls compared.")
+    print(f"  polls on which 0.7.2 alerted: {alerted}, still an alert now: {still}; 0.7.2 ended in a traceback: "
+          f"{no_prior} sequences (no prior result to compare); SEQUENCES THAT SAY LESS NOW: {len(lower)}")
+    for i in lower[:show]:
+        odd = [{key: value for key, value in poll.items() if TICKER.get(key) != value} for poll in ticker_case(seed, i)]
+        print(f"    case {i}: {odd!r:.150} | 0.7.2: {old[i].get('said')} | now: {new[i].get('said', new[i].get('crash'))}")
+    return len(lower)
+
+
+def compare_cex_preps(old: list[dict[str, Any]], new: list[dict[str, Any]], seed: str, show: int) -> int:
+    rank = {"HARD PASS": 3, "RISKY": 2, "INCOMPLETE": 1}
+
+    def level(record: dict[str, Any]) -> int:
+        return next((value for name, value in rank.items() if record["verdict"].startswith(name)), 0)
+
+    held = no_prior = 0
+    lost: dict[str, list[int]] = collections.defaultdict(list)
+    for o, n in _paired(old, new, "cex-prep"):
+        if "crash" in o:
+            no_prior += 1
+        elif "crash" in n:
+            lost[n["crash"]].append(o["i"])
+        elif level(n) < level(o):
+            lost["a lower verdict"].append(o["i"])
+        elif n["flags"] < o["flags"]:
+            lost["fewer flags"].append(o["i"])
+        elif level(o) == 3 and o["exit"] == 2 and n["exit"] != 2:
+            lost[f"HARD PASS: exit code {n['exit']} for 2"].append(o["i"])
+        else:
+            held += 1
+    failures = sum(len(cases) for cases in lost.values())
+    print(f"\nCEX PREP: {len(old)} runs, a ticker with a plan asked for next to it.")
+    print(f"  the screen's verdict and flags as before or stronger, a refusal still exit code 2: {held}; "
+          f"0.7.2 ended in a traceback: {no_prior} (no prior verdict to compare); LESS IN CEX PREP NOW: {failures}")
+    for what, cases in sorted(lost.items()):
+        print(f"  LESS IN CEX PREP NOW ({what}): {len(cases)} runs")
+        for i in cases[:show]:
+            odd = {key: value for key, value in cex_prep_ticker(seed, i).items() if TICKER.get(key) != value}
+            print(f"    case {i}: {odd!r:.110} numbers {prep_numbers(seed, i)} | 0.7.2: {old[i].get('verdict')!s:.14} "
+                  f"{old[i].get('flags')} flags exit {old[i].get('exit')} | now: "
+                  f"{new[i].get('verdict', new[i].get('crash'))!s:.14} {new[i].get('flags')} flags exit {new[i].get('exit')}")
+    return failures
+
+
+def compare_outages(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> int:
+    def first(got: list[list[int]], level: int) -> Optional[int]:
+        return next((tick for tick, sent in got if sent >= level), None)
+
+    tally: dict[str, collections.Counter] = {"an alert or more": collections.Counter(), "EXECUTE": collections.Counter()}
+    for o, n in _paired(old, new, "outage"):
+        for level, name in ((1, "an alert or more"), (2, "EXECUTE")):
+            a, b = first(o["got"], level), first(n["got"], level)
+            if a is None and b is None:
+                key = "neither"
+            elif a is None:
+                key = "now only"
+            elif b is None:
+                key = "NEVER NOW"
+            else:
+                key = "earlier now" if b < a else ("same tick" if b == a else "LATER NOW")
+            tally[name][key] += 1
+    print(f"\nALERT DELIVERY: {len(old)} tapes, with a channel that is down for part of each.  "
+          "When that channel first gets:")
+    order = ["same tick", "earlier now", "now only", "neither", "LATER NOW", "NEVER NOW"]
+    for name, counts in tally.items():
+        print(f"  {name:>17s}: " + ", ".join(f"{key} {counts.get(key, 0)}" for key in order))
+    return sum(counts.get("LATER NOW", 0) + counts.get("NEVER NOW", 0) for counts in tally.values())
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--old", type=Path, help="folder holding the `memecheck` package of v0.7.2")
     parser.add_argument("--new", type=Path, default=Path(__file__).resolve().parents[1],
                         help="folder holding the `memecheck` package to check (default: this repository)")
     parser.add_argument("--cases", type=int, default=20_000, help="generated scans (default 20000)")
+    parser.add_argument("--pools", type=int, default=20_000, help="generated lists of pools (default 20000)")
+    parser.add_argument("--preps", type=int, default=5_000, help="generated prep runs (default 5000)")
     parser.add_argument("--tapes", type=int, default=2_000, help="generated tapes (default 2000)")
+    parser.add_argument("--outages", type=int, default=2_000, help="tapes with a channel down (default 2000)")
+    parser.add_argument("--tickers", type=int, default=5_000, help="generated ticker sequences (default 5000)")
+    parser.add_argument("--cex-preps", type=int, default=5_000, help="generated cex-prep runs (default 5000)")
     parser.add_argument("--seed", default="2026-12-28")
     parser.add_argument("--show", type=int, default=5, help="how many cases of each kind to print")
-    parser.add_argument("--worker", choices=["scans", "tapes"], help=argparse.SUPPRESS)
+    parser.add_argument("--worker", choices=sorted(WORKERS), help=argparse.SUPPRESS)
     parser.add_argument("--root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--n", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -449,7 +867,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.worker:
         sys.path.insert(0, str(args.root))
         _refuse_network()
-        (_work_scans if args.worker == "scans" else _work_tapes)(args.seed, args.n)
+        WORKERS[args.worker](args.seed, args.n)
         return 0
 
     if args.old is None:
@@ -457,13 +875,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     for root in (args.old, args.new):
         if not (root / "memecheck" / "__init__.py").is_file():
             parser.error(f"no memecheck package in {root}")
+    def both(what: str, n: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return _run_version(args.old, what, args.seed, n), _run_version(args.new, what, args.seed, n)
+
     failures = 0
     if args.cases:
-        failures += compare_scans(_run_version(args.old, "scans", args.seed, args.cases),
-                                  _run_version(args.new, "scans", args.seed, args.cases), args.seed, args.show)
+        failures += compare_scans(*both("scans", args.cases), args.seed, args.show)
+    if args.pools:
+        failures += compare_pools(*both("pools", args.pools), args.seed, args.show)
+    if args.preps:
+        failures += compare_preps(*both("preps", args.preps), args.seed, args.show)
     if args.tapes:
-        failures += compare_tapes(_run_version(args.old, "tapes", args.seed, args.tapes),
-                                  _run_version(args.new, "tapes", args.seed, args.tapes))
+        failures += compare_tapes(*both("tapes", args.tapes))
+    if args.outages:
+        failures += compare_outages(*both("outages", args.outages))
+    if args.tickers:
+        failures += compare_tickers(*both("tickers", args.tickers), args.seed, args.show)
+    if args.cex_preps:
+        failures += compare_cex_preps(*both("cex-preps", args.cex_preps), args.seed, args.show)
     print("\n" + ("NEVER MILDER than 0.7.2 on these inputs." if not failures else f"{failures} FAILURES."))
     return 1 if failures else 0
 

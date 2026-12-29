@@ -20,10 +20,11 @@ import json
 import pytest
 
 from memecheck import cli
-from memecheck.common import cex_health, deployer, journal, mmr_tiers
+from memecheck.common import cex_health, deployer, geckoterminal, journal, jupiter, mmr_tiers, sources
 from memecheck.common.position import (
     DEFAULT_FEE_BPS,
     DEFAULT_SPOT_FEE_BPS,
+    asked_notional,
     compute_plan,
     format_plan,
     plan_to_dict,
@@ -216,7 +217,10 @@ def test_a_spot_position_larger_than_the_account_is_still_scanned(monkeypatch, c
     calls = fake_scan(monkeypatch, verdict)
     got = cli._run_prep(prep_args(account=1000.0, risk=1.0, entry=1.0, stop=0.999))
     out = capsys.readouterr().out
-    assert got == code and calls == [{"addr": ADDR, "chain": None, "buy_size_usd": None}]
+    # the purchase is simulated at the size asked for, which is the size 0.7.2 planned
+    size = asked_notional(1000.0, 1.0, 1.0, 0.999)
+    assert size == pytest.approx(10_000.0)
+    assert got == code and calls == [{"addr": ADDR, "chain": None, "buy_size_usd": size}]
     assert "⛔ NO PLAN" in out and "TRADE PLAN" not in out
     assert "risking 1% with a stop 0.10% away needs a position of $10,000.00, more than the $1,000.00 account." in out
     assert (says in out) if says else ("The scan above says" not in out)
@@ -230,11 +234,76 @@ def test_a_spot_position_larger_than_the_account_is_still_scanned(monkeypatch, c
     assert payload["gate"]["no_pool"] is (verdict == NO_DATA)
 
 
-def test_numbers_the_planner_cannot_use_still_stop_before_the_scan(monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("numbers, why, size", [
+    # 0.7.2 planned a short for this one, scanned, and said HONEYPOT
+    (dict(entry=1.0, stop=1.05), "a stop above the entry describes a short", asked_notional(1000.0, 1.0, 1.0, 1.05)),
+    (dict(leverage=-3.0), "leverage must be above zero", asked_notional(1000.0, 1.0, 1.0, 0.9)),
+    (dict(entry=float("inf")), "entry_price must be a finite number", "nan"),
+    (dict(account=1e308, risk=100.0, entry=100.0, stop=99.0, leverage=5.0), "beyond what can be planned", float("inf")),
+    # ... and these 0.7.2 ended in a traceback on
+    (dict(entry=1.0, stop=1.0), "entry_price and stop_price cannot be equal", None),
+    (dict(account=-5.0), "account_usd must be positive", asked_notional(-5.0, 1.0, 1.0, 0.9)),
+    (dict(risk=0.0), "risk_pct must be in (0, 100]", 0.0),
+])
+def test_whatever_the_numbers_are_the_token_is_scanned(monkeypatch, capsys, numbers, why, size) -> None:
+    """The fourth review, case 4a: with a stop above the entry `prep` ended in one line
+    before the scan, and a honeypot went unreported. Numbers no plan can be made of
+    are a reason to print no plan, not a reason to skip the scan."""
     calls = fake_scan(monkeypatch, HONEYPOT)
-    assert cli._run_prep(prep_args(entry=1.0, stop=1.0)) == 3            # entry equal to stop: not a plan at all
+    assert cli._run_prep(prep_args(**numbers)) == 2
     captured = capsys.readouterr()
-    assert calls == [] and rows() == [] and captured.err.startswith("prep: ") and captured.out == ""
+    assert captured.err == "" and "⛔ NO PLAN" in captured.out and "TRADE PLAN" not in captured.out
+    assert "The scan above says a HONEYPOT." in captured.out and why in captured.out
+    (call,) = calls
+    if size == "nan":
+        assert call["buy_size_usd"] != call["buy_size_usd"]
+    else:
+        assert call["buy_size_usd"] == size
+    (row,) = rows()
+    assert (row.refused, row.forced, row.verdict, row.position_notional_usd) == (True, False, HONEYPOT, 0.0)
+    assert row.notes.startswith("no plan: ") and why in row.notes
+    # the same in JSON, and it is JSON whatever the numbers were
+    assert cli._run_prep(prep_args(as_json=True, **numbers)) == 2
+    printed = capsys.readouterr().out
+    assert "NaN" not in printed and "Infinity" not in printed
+    payload = json.loads(printed)
+    assert payload["verdict"] == HONEYPOT and "plan" not in payload and why in payload["gate"]["no_plan"]
+
+
+def answers(monkeypatch, table) -> None:
+    """What the sources answer, by a part of the address asked. The real scan runs on it."""
+    def get_json(url, timeout=15):
+        for part, answer in table:
+            if part in url:
+                return answer
+        return {"_error": "HTTP 404 for " + url}
+
+    for module in (sources, geckoterminal, jupiter):
+        monkeypatch.setattr(module, "get_json", get_json)
+
+
+def test_with_no_plan_the_purchase_is_simulated_all_the_same(monkeypatch, capsys) -> None:
+    """The fourth review, case 4b: a stop 0.1% away on a thin pool one hour old with five
+    sells to a buy. 0.7.2 simulated the $10,000 purchase, which made the fourth flag: HARD
+    PASS, exit 2. Scanned without a purchase size the same token was RISKY, exit 1."""
+    import time
+
+    young = {"chainId": "ethereum", "dexId": "uniswap", "pairAddress": "0xpool",
+             "baseToken": {"symbol": "TOK", "address": ADDR}, "quoteToken": {"symbol": "Q", "address": "0xquote"},
+             "priceUsd": "0.5", "priceNative": "0.0033", "liquidity": {"usd": 15_000.0},
+             "volume": {"h24": 7_500.0}, "txns": {"h24": {"buys": 400, "sells": 2000}},
+             "marketCap": 150_000.0, "fdv": 150_000.0, "pairCreatedAt": int(time.time() * 1000) - 3_600_000}
+    not_a_trap = {"honeypotResult": {"isHoneypot": False}, "simulationSuccess": True,
+                  "simulationResult": {"buyTax": 0, "sellTax": 0}, "contractCode": {"openSource": True}, "flags": []}
+    answers(monkeypatch, [("dexscreener.com/latest/dex/tokens", {"pairs": [young]}), ("honeypot.is", not_a_trap)])
+    assert cli._run_prep(prep_args(account=1000.0, risk=1.0, entry=1.0, stop=0.999)) == 2
+    out = capsys.readouterr().out
+    assert "Buying $10.00K here moves the price" in out and "Verdict: HARD PASS" in out
+    assert "⛔ NO PLAN" in out and "The scan above says HARD PASS." in out
+    # without the purchase it is three flags, which is what a plain scan of the token says
+    result, code = scanner_runner.run_token(ADDR)
+    capsys.readouterr()
+    assert code == 1 and len(result["flags"]) == 3 and result["verdict"].startswith("RISKY")
 
 
 def test_spot_plan_arithmetic() -> None:
@@ -379,11 +448,29 @@ def test_a_refused_cex_prep_is_in_the_journal(monkeypatch, capsys) -> None:
     assert recorded == [("cex", "XRP", True, False), ("cex", "XRP", True, False), ("cex", "XRP", False, True)]
 
 
-def test_cex_prep_with_unusable_numbers_is_one_line(monkeypatch, capsys) -> None:
-    fake_exchange(monkeypatch, "clean")
-    assert cli._run_cex_prep(cex_args(entry=1.0, stop=1.0)) == 3
-    assert capsys.readouterr().err.strip() == "cex-prep: entry_price and stop_price cannot be equal"
-    assert rows() == []
+@pytest.mark.parametrize("verdict, code", [
+    ("HARD PASS (4 flags)", 2), ("RISKY — proceed only with money already written off", 1),
+    ("INCOMPLETE — 1 check did not run", 3), ("clean", 3),
+])
+def test_cex_prep_reports_the_screen_also_when_no_plan_can_be_made(monkeypatch, capsys, verdict, code) -> None:
+    """0.7.2 planned with any number it was given and then reported the screen, HARD PASS
+    as exit 2. Ending in one line because of the numbers lost that verdict."""
+    fake_exchange(monkeypatch, verdict)
+    assert cli._run_cex_prep(cex_args(leverage=-3.0)) == code
+    captured = capsys.readouterr()
+    assert captured.err == "" and f"Verdict: {verdict}" in captured.out and "a note" in captured.out
+    assert "⛔ NO PLAN" in captured.out and "leverage must be above zero" in captured.out
+    assert "TRADE PLAN" not in captured.out
+    assert ("The screen above says HARD PASS." in captured.out) is (code == 2)
+    (row,) = rows()
+    assert (row.venue, row.refused, row.forced, row.verdict) == ("cex", True, False, verdict)
+    assert row.notes.startswith("no plan: leverage must be above zero")
+    # the same in JSON
+    assert cli._run_cex_prep(cex_args(leverage=-3.0, as_json=True)) == code
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["cex_check"]["verdict"] == verdict and "plan" not in payload
+    assert payload["gate"]["refused"] is True and payload["gate"]["no_plan"].startswith("leverage must be above zero")
+    assert payload["gate"]["reason"] == ("HARD PASS" if code == 2 else "no plan could be made")
 
 
 # ----------------------------- the deployer option --------------------------

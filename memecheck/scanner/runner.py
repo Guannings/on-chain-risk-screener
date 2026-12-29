@@ -18,7 +18,7 @@ from memecheck.common.analyzers import (
     honeypot_not_run,
     unreadable,
 )
-from memecheck.common.format import fmt_usd, is_solana_address, number, obj, pct
+from memecheck.common.format import fmt_usd, is_solana_address, json_safe, number, obj, pct
 from memecheck.common.liquidity_math import (
     derive_reserves,
     fee_bps_for_dex,
@@ -317,7 +317,8 @@ def run_token(
                     f"Thin liquidity ({fmt_usd(rugcheck_liquidity)}, RugCheck's figure) — "
                     "you ARE the slippage on the way out."
                 )
-            not_checked[:] = [item for item in not_checked if not item.startswith("liquidity size")]
+            not_checked[:] = [item for item in not_checked
+                              if item != "liquidity size (no pool reports a figure)"]
         result["sources"]["rugcheck"] = {
             "flags": f, "notes": notes, "metrics": rc_metrics
         }
@@ -396,4 +397,7 @@ def run_token(
             )
         print("Not financial advice. The checks catch rugs, not bad bets.")
 
-    return result, exit_code_for(verdict, all_flags)
+    # A label copied from a source as it came can be a number that is not one
+    # (a token symbol of Infinity). The result is what `--json` prints and what a
+    # caller of this function reads, so it holds nothing JSON cannot.
+    return json_safe(result), exit_code_for(verdict, all_flags)

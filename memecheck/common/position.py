@@ -118,6 +118,37 @@ class PositionPlan:
 # ----------------------------- core --------------------------------------
 
 
+def asked_notional(account_usd: float, risk_pct: float, entry_price: float, stop_price: float) -> float:
+    """The position at which hitting the stop loses exactly the risk.
+
+    The arithmetic is 0.7.2's, step for step, and it is in one place: `prep`
+    simulates the purchase at this size also when no plan can be made of it, and
+    the size has to be the one 0.7.2 simulated.
+    """
+    dollar_risk = account_usd * (risk_pct / 100.0)
+    sl_distance_pct = abs(entry_price - stop_price) / entry_price * 100.0
+    return dollar_risk / (sl_distance_pct / 100.0)
+
+
+def _not_finite(plan: Any) -> Optional[str]:
+    """The name of the first figure in the plan that is not a finite number, or None."""
+    import dataclasses
+
+    for field_ in dataclasses.fields(plan):
+        value = getattr(plan, field_.name)
+        if field_.name == "sl_to_liq_ratio" and value == math.inf:
+            continue            # infinite on purpose: the stop against a liquidation distance of zero
+        if isinstance(value, float) and not math.isfinite(value):
+            return field_.name
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if dataclasses.is_dataclass(item):
+                    inner = _not_finite(item)
+                    if inner:
+                        return f"{field_.name}.{inner}"
+    return None
+
+
 class SpotPositionTooLarge(ValueError):
     """The risk and the stop ask for a spot purchase larger than the account.
 
@@ -192,7 +223,7 @@ def compute_plan(
     sl_distance_pct = abs(entry_price - stop_price) / entry_price * 100.0
 
     # Position sized so that hitting the stop loses exactly dollar_risk.
-    position_notional = dollar_risk / (sl_distance_pct / 100.0)
+    position_notional = asked_notional(account_usd, risk_pct, entry_price, stop_price)
     quantity = position_notional / entry_price
 
     # Leverage: caller's value if given; else minimum needed to fit the trade.
@@ -368,7 +399,7 @@ def compute_plan(
             TPScenario(r=k, price=tp_price, gross_pnl_usd=gross, net_pnl_usd=net)
         )
 
-    return PositionPlan(
+    plan = PositionPlan(
         account_usd=account_usd,
         risk_pct=risk_pct,
         entry_price=entry_price,
@@ -401,6 +432,13 @@ def compute_plan(
         margin_message=margin_message,
         maint_margin_from_venue_schedule=own_list,
     )
+    unbounded = _not_finite(plan)
+    if unbounded:
+        raise ValueError(
+            "these numbers are beyond what can be planned with "
+            f"({unbounded.replace('_', ' ')} did not come out as a finite number)"
+        )
+    return plan
 
 
 def _step_range(step: Any) -> str:

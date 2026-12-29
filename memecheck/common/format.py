@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from fractions import Fraction
 from typing import Any, Optional
 
 
@@ -82,21 +83,47 @@ def raw_number(x: Any) -> Any:
     return raw_measure(x)
 
 
-def total(values: Any) -> float:
-    """The sum of `raw_number` values, added in order as 0.7.2's arithmetic added them.
+def total(values: Any) -> Any:
+    """The sum of `raw_number` values, as 0.7.2's `sum()` gave it.
 
-    Whole numbers are added exactly. Where a whole number too large for a float
-    meets a float (0.7.2 ended in a traceback there), it counts as infinity.
-    The result is a float; it can be infinite, or not-a-number when infinities
-    of both signs met.
+    Python's own `sum` is used, so whole numbers are added exactly and floats are
+    added the way this Python adds them (with compensation from 3.12 on, which
+    decides whether four pools of $20,000.00 in all come to 19999.999999999996).
+    The result is a whole number when every figure was one, otherwise a float;
+    it can be infinite, or not-a-number when infinities of both signs met.
+
+    Where a whole number too large for a float meets a float, `sum` raises and
+    0.7.2 ended in a traceback. There the figures are added one at a time with
+    that whole number as infinity.
     """
-    running: Any = 0
-    for value in values:
+    values = list(values)
+    try:
+        return sum(values)
+    except OverflowError:
+        running: Any = 0
+        for value in values:
+            try:
+                running = running + value
+            except OverflowError:
+                running = as_float(running) + as_float(value)
+        return running
+
+
+def exceeds(a: Any, b: Any, times: float = 1.0) -> bool:
+    """a > b * times, compared as Python compares the figures as given.
+
+    Whole numbers are compared exactly, also against floats: 13510798882111489
+    is above 1.5 times 9007199254740992, though the two sides are the same
+    float. Where b is a whole number too large to multiply by a float (0.7.2
+    ended in a traceback there), the product is worked out exactly.
+    """
+    try:
+        return bool(a > b * times)
+    except OverflowError:
         try:
-            running = running + value
-        except OverflowError:
-            running = as_float(running) + as_float(value)
-    return as_float(running)
+            return bool(a > b * Fraction(times))
+        except (OverflowError, ValueError, TypeError):      # `times` itself is not a finite number
+            return as_float(a) > as_float(b) * times
 
 
 def as_float(x: Any) -> float:
@@ -119,6 +146,33 @@ def booleans_as_figures(node: Any, keys: frozenset, _depth: int = 0) -> int:
     if isinstance(node, list):
         return sum(booleans_as_figures(v, keys, _depth + 1) for v in node[:5000])
     return 0
+
+
+def held(x: Any, limit: float = 1e15) -> Optional[float]:
+    """`measure(x)` held within plus and minus `limit`, which is beyond any market.
+
+    For a figure that is printed, written to a log or compared ONCE with a
+    threshold. Not for a figure that is divided by another afterwards: two held
+    figures divide to 1, where infinity over infinity is nothing at all.
+    """
+    value = measure(x)
+    return None if value is None else max(-limit, min(limit, value))
+
+
+def json_safe(x: Any) -> Any:
+    """x with every float that is not finite replaced by None.
+
+    `json.dumps` writes NaN and Infinity, which are not JSON; a label copied from
+    a source as it came (a token symbol that was the number infinity) put them
+    into `scan --json`.
+    """
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {key: json_safe(value) for key, value in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [json_safe(value) for value in x]
+    return x
 
 
 def obj(x: Any) -> dict[str, Any]:

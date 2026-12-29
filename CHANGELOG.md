@@ -13,14 +13,21 @@ at, that the monitor was silent at the moment it exists for, and that the
 planner's margin table was not the exchange's. The README has the same
 list in prose under "Corrections".
 
-For the same pools and readings, the goal for the scan, the `prep`
-gate and the monitor rules is to preserve every flag and refusal from
-0.7.2. Separate tests cover the gate. For scans and monitor rules,
-`scripts/compare_with_0_7_2.py` runs the code of
-the `v0.7.2` tag and this version on the same generated inputs. Of the
-11,985 answers that 0.7.2 flagged among its default 20,000, none has a
-lower verdict or fewer flags now, and on its 2,000 tapes (288,980 ticks)
-the monitor's rules never say less on any tick than they did.
+The correction was held to one rule: whatever 0.7.2 flagged, refused or
+alerted on is still flagged, refused or alerted on, and no later, for
+the same pools, tickers and readings. `scripts/compare_with_0_7_2.py`
+runs the code of the `v0.7.2` tag and this version on the same generated
+inputs. Of the 11,985 answers that 0.7.2 flagged among its default
+20,000, none has a lower verdict or fewer flags now, and on its 2,000
+tapes (288,980 ticks) the monitor's rules never say less on any tick
+than they did. The same script compares which pool is scanned (20,000
+lists of pools), the verdict `prep` reports (5,000 runs), when a channel
+that was down gets an alert (2,000 tapes), what `cex-watch` says of
+odd tickers (15,000 polls) and the verdict `cex-prep` reports (5,000
+runs); in none of them does this version say less or say it later. Two things are outside the rule on purpose: the planner
+uses Kraken's own margin schedule also where it is lower than the old
+table, and `watch` takes a poll for a reading only if its figures can
+be a pool's (see below).
 
 ### The "100% recall" claim is withdrawn
 
@@ -66,18 +73,26 @@ the monitor's rules never say less on any tick than they did.
 - Answers in unexpected shapes (text where a number belongs, a list where
   an object does) are read as "not reported" and listed as not checked.
   A figure too large to hold counts as huge and `true`/`false` as 1/0, as
-  they did. The latter is also listed as not checked. Pool ordering,
-  transaction comparisons, liquidity ratios, basis, spread and funding
-  use the inputs before any limits for display. Indeterminate liquidity
+  they did. The latter is also listed as not checked. The pools are put
+  in order, their figures added and the sums compared on the figures as
+  they came, before any number is limited for display; so are the
+  liquidity ratios, and in `cex-check` and `cex-watch` the basis, the
+  spread, the funding and the open interest against its first reading.
+  Indeterminate liquidity
   ratios and non-finite transaction counts are listed as not checked.
   What an analyzer has found is kept when the rest of an answer cannot be
   read. The scan no longer ends in a traceback, whose exit code 1 means
   "red flags".
 - The pools' figures are added as 0.7.2 added them: whole numbers
   exactly, however large, so two counts of plus and minus 10^400 cancel
-  and the real counts decide. A dollar figure of 10^15 or more still
-  takes part in the comparisons and is also listed as not checked, so a
-  pool reporting one is never called clean.
+  and the real counts decide, and floats by Python's own `sum`. A
+  liquidity, volume, market-cap or fully-diluted figure of 10^15 dollars
+  or more, above or below zero, still takes part in the comparisons, and
+  the check it belongs to is also listed as not checked, so a scan in
+  which a pool reports one does not come out clean.
+- Every `--json` output is JSON. A figure that is not a finite number
+  (a token symbol that was the number Infinity, copied as it came) is
+  written as `null`; 0.7.2 printed `NaN` and `Infinity`.
 - Where DexScreener gives no liquidity figure (bonding-curve pools), a
   Solana token's thin-liquidity check runs on RugCheck's figure.
 - `--buy-size`, `--max-slippage`, `--fee-bps`, `--liq` and `--lev` are
@@ -108,8 +123,14 @@ the monitor's rules never say less on any tick than they did.
   of zero and trips the critical floor, and is not switched away from.
   Up to 0.7.2 each of the three produced a line on stderr and nothing
   else: no tick, no alert, no audit record.
-- No answer, however oddly shaped, ends the stream. Prices and reserves
-  that are not positive, finite numbers are not readings.
+- No answer, however oddly shaped, ends the stream. In `watch` a poll
+  is a reading only if its figures can be a pool's: finite prices that
+  are not zero, a quote-token price above zero, positive reserves (a
+  reserve that is not one is passed over for the pool's dollar
+  liquidity). Otherwise the poll is logged as failed, and three in a row
+  raise an alert. This is a difference from 0.7.2 on purpose. It
+  computed with whatever it was given, could fire on the result, and
+  could take it for the baseline.
 - Each windowed rule counts consecutive ticks separately for each reference
   and fires when either count reaches its threshold. The display shows the
   lower of the two changes. The references are the most
@@ -121,8 +142,14 @@ the monitor's rules never say less on any tick than they did.
   tick (`--alert-repeat`). New, more severe and different alerts are sent
   at once, and so is one that had been gone for three polls. Outage
   alerts stay open until three consecutive readings confirm recovery.
-  Failed channels retry in the background after 5, 10, 20 seconds and
-  so on while the alert holds. Each regular repeat restarts the schedule.
+  A channel that failed to deliver is tried again on every poll on which
+  the alert still holds, as it was in 0.7.2, in the background and one
+  try per alert at a time; the channels that have the alert are left
+  alone until the regular repeat.
+- `cex-watch` reads a ticker's figures as `cex-check` does (`true` is 1,
+  `1e999` is a huge figure), so a figure that is not what it should be
+  raises the alert it raised in 0.7.2. A poll whose mark price is
+  missing, zero, below zero or not a number gave no reading.
 - `--max-ticks` counts polls, failed ones included, so a limited run
   always ends. A watch started on an empty pool says so, and takes its
   baseline from the first reading with liquidity in it.
@@ -160,11 +187,17 @@ the monitor's rules never say less on any tick than they did.
   rate it uses is the default and not a fetched one.
 - `prep` without `--leverage`, `--symbol` or `--funding` plans a spot
   purchase: swap fees, no funding, no liquidation, never larger than the
-  account. An oversized spot purchase still gets a scan and verdict,
-  without a plan. It refuses whenever no pool was found, whatever the verdict,
+  account. It refuses whenever no pool was found, whatever the verdict,
   and warns on `INCOMPLETE`.
+- When no plan can be made of the numbers (a spot purchase larger than
+  the account or with its stop above the entry, a number that cannot be
+  used), `prep` still scans the token, at the purchase size the risk and
+  the stop ask for, and `cex-prep` still prints its screen. A `HONEYPOT`
+  or `HARD PASS` is exit code 2 then too. 0.7.2 planned with any number
+  and always reached the verdict.
 - A short's target at or below a price of zero is shown as not reachable.
-- Numbers the planner cannot use end in one line and exit code 3.
+- Numbers `plan` cannot use end in one line and exit code 3, and so do
+  numbers whose plan does not come out in finite figures.
 - Every `prep` / `cex-prep` run that reaches a verdict is journalled,
   refused and `--json` runs included.
 
@@ -178,7 +211,7 @@ the monitor's rules never say less on any tick than they did.
 - Blog post corrected and marked as corrected.
 
 ### Tests and CI
-- 269 → 867 tests. No test can reach the network (a connection attempt
+- 269 → 897 tests. No test can reach the network (a connection attempt
   fails the test) or write to the home folder (the prep tests used to
   write to the real `~/.memecheck/journal.sqlite`).
 - CI also runs on Python 3.13 and 3.14. One new job builds the wheel,

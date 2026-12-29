@@ -17,6 +17,7 @@ import urllib.error
 import pytest
 
 import memecheck
+from memecheck import cli
 from memecheck.common import geckoterminal as gt_mod
 from memecheck.common import http as http_mod
 from memecheck.common import sources as sources_mod
@@ -1542,7 +1543,35 @@ def test_a_liquidity_of_true_orders_a_pool_as_one_dollar() -> None:
 
     assert sources._liq_of({"liquidity": {"usd": True}}) == 1.0
     assert sources._liq_of({"liquidity": {"usd": False}}) == 0.0 == sources._liq_of({"liquidity": "deep"}) == sources._liq_of({})
-    assert sources._liq_of({"liquidity": {"usd": float("nan")}}) == 0.0
+    assert sources._liq_of({"liquidity": {"usd": "12.5"}}) == 12.5
+
+
+def test_the_pools_sort_on_the_figure_as_it_came(monkeypatch) -> None:
+    """Three orderings the float of the figure gets differently from 0.7.2, which sorted
+    on the figure as given. Each one sent the scan to another chain and lost a honeypot."""
+    from memecheck.common import sources
+
+    nan = float("nan")
+    key = sources._liq_of({"liquidity": {"usd": nan}})
+    assert key != key                                           # not-a-number stays what it is
+    assert sources._liq_of({"liquidity": {"usd": 2 ** 53 + 1}}) > sources._liq_of({"liquidity": {"usd": float(2 ** 53)}})
+    assert sources._liq_of({"liquidity": {"usd": float("inf")}}) > sources._liq_of({"liquidity": {"usd": 10 ** 400}})
+
+    def first_chain(*pools) -> str:
+        monkeypatch.setattr(sources, "get_json", lambda url, timeout=15: {"pairs": list(pools)})
+        primary, pairs, err = sources.fetch_dex_pairs(EVM, None)
+        assert err is None
+        return primary["chainId"]
+
+    def on(chain, liquidity) -> dict:
+        return {**pair(chain=chain), "pairAddress": "0x" + chain, "liquidity": {"usd": liquidity}}
+
+    # a pool listed first with a liquidity of not-a-number stays first, as it did
+    assert first_chain(on("bsc", nan), on("ethereum", 80_000.0)) == "bsc"
+    # infinity is above a whole number of 401 digits
+    assert first_chain(on("ethereum", 10 ** 400), on("bsc", float("inf"))) == "bsc"
+    # 9007199254740993 is above 9007199254740992.0, though they are the same float
+    assert first_chain(on("ethereum", float(2 ** 53)), on("base", 2 ** 53 + 1)) == "base"
 
 
 @pytest.mark.parametrize("buys, sells, flagged", [(10.0, 15.9, True), (0.2, 0.5, True), (10.0, 15.0, False),
@@ -1599,14 +1628,30 @@ def test_whole_numbers_are_added_exactly_however_large() -> None:
     infinity minus infinity, which is not a number, and the flag was lost."""
     from memecheck.common.format import as_float, raw_number, total
 
+    from memecheck.common.format import exceeds
+
     huge = 10 ** 400
-    assert total([huge, -huge, 0, 0, 400]) == 400.0
-    assert total([huge, 400]) == float("inf") and total([-huge]) == float("-inf")
+    assert total([huge, -huge, 0, 0, 400]) == 400
+    assert total([huge, 400]) == huge + 400 and total([-huge]) == -huge     # whole numbers stay whole
     assert total([huge, 1.5]) == float("inf")                       # a float met it: 0.7.2 ended in a traceback there
+    cancelled = total([huge, float("-inf")])
+    assert cancelled != cancelled                                   # ... and the float still counts: infinity minus infinity
     assert total([1e308, 1e308]) == float("inf")
     mixed = total([float("inf"), float("-inf"), 5])
     assert mixed != mixed                                           # infinities of both signs: not a number, as it was
-    assert total([]) == 0.0 and total([True, True, False]) == 2.0
+    assert total([]) == 0 and total([True, True, False]) == 2
+    # floats are added by Python's own sum, as 0.7.2 added them: on Python 3.12 and later that is
+    # with compensation, and these four pools come to just under $20,000
+    four = [16738.42, 1815.08, 1149.1, 297.4]
+    assert total(four) == sum(four)
+    # comparisons on the figures as given
+    assert exceeds(3 * 2 ** 52 + 1, 2 ** 53, 1.5) and not exceeds(3 * 2 ** 52, 2 ** 53, 1.5)
+    assert exceeds(-huge, float("-inf"), 1.5) and not exceeds(float("-inf"), float("-inf"), 1.5)
+    # a count too large to multiply by a float (0.7.2 ended in a traceback): worked out exactly
+    assert exceeds(10 ** 401, huge, 1.5) and not exceeds(huge, huge, 1.5) and not exceeds(5, huge, 1.5)
+    assert exceeds(3 * huge // 2 + 1, huge, 1.5) and not exceeds(3 * huge // 2, huge, 1.5)
+    assert exceeds(float("inf"), huge, 1.5) and not exceeds(float("nan"), huge, 1.5)
+    assert not exceeds(huge, huge, float("inf")) and exceeds(huge, -huge, float("inf"))
     assert [raw_number(x) for x in (7, True, False, 2.5, "3", "1e999", None, "x", float("nan"), [1])] == [
         7, 1, 0, 2.5, 3.0, float("inf"), None, None, None, None]
     assert isinstance(raw_number(huge), int) and as_float(huge) == float("inf") and as_float(-huge) == float("-inf")
@@ -1630,15 +1675,70 @@ def test_a_dollar_figure_beyond_any_market_is_not_a_check_that_ran(monkeypatch, 
     clean on the float. The comparisons still run on it; the scan is not called clean."""
     odd = pair(liquidity={"usd": huge})
     flags, notes, metrics = analyze_dexscreener(odd, [odd])
-    assert "liquidity size (the figure reported is not one a market has)" in metrics["not_checked"]
+    assert "liquidity size (a figure reported is not one a market has)" in metrics["not_checked"]
     assert not any(flag.startswith("Thin liquidity") for flag in flags)
     result, code = scan(monkeypatch, SOL, found(odd), rug=rug_report())
     assert code != 0 and not result["complete"]
     for field, what in (("marketCap", "market cap"), ("volume", "24h volume")):
         odd = pair(**{field: ({"h24": huge} if field == "volume" else huge)})
         metrics = analyze_dexscreener(odd, [odd])[2]
-        assert f"{what} (the figure reported is not one a market has)" in metrics["not_checked"], field
+        assert f"{what} (a figure reported is not one a market has)" in metrics["not_checked"], field
     # a large real market is not caught by it
     deep = pair(liquidity={"usd": 9.9e14}, marketCap=9.9e14, volume={"h24": 9.9e14})
     assert not any("not one a market has" in item for item in analyze_dexscreener(deep, [deep])[2]["not_checked"])
 
+
+def test_every_figure_a_pool_reports_is_looked_at_not_only_the_totals(monkeypatch) -> None:
+    """The four answers the fourth review found that were still called clean."""
+    inf = float("inf")
+    note = "liquidity size (a figure reported is not one a market has)"
+    # plus and minus 1e999 in two pools: the total is not a number, and RugCheck's figure
+    # settles "no pool reports a figure", but not that two of the figures are not real
+    pools = [pair(liquidity={"usd": inf}), pair(liquidity={"usd": -inf})]
+    result, code = scan(monkeypatch, SOL, found(*pools), rug=rug_report(totalMarketLiquidity=80_000.0))
+    assert note in result["not_checked"] and code == 3
+    # two figures beyond any market that add up to one that is not
+    pools = [pair(liquidity={"usd": 2e15}), pair(liquidity={"usd": -1.5e15})]
+    assert note in analyze_dexscreener(pools[0], pools)[2]["not_checked"]
+    # a market cap that is fine next to a fully diluted value that is not
+    odd = pair(marketCap=1_000_000.0, fdv=1e16)
+    assert "market cap (a figure reported is not one a market has)" in analyze_dexscreener(odd, [odd])[2]["not_checked"]
+    # the entries for a ratio nobody can work out
+    odd = pair(liquidity={"usd": "1e999"}, marketCap="1e999", volume={"h24": "1e999"})
+    entries = analyze_dexscreener(odd, [odd])[2]["not_checked"]
+    assert "liquidity against market cap (indeterminate ratio)" in entries
+    assert "trading volume against liquidity (indeterminate ratio)" in entries
+
+
+@pytest.mark.parametrize("buys, sells, flagged", [
+    (2 ** 53, 3 * 2 ** 52 + 1, True),               # one above 1.5 times the buys, and the same float as 1.5 times
+    (2 ** 53, 3 * 2 ** 52, False),
+    (float("-inf"), -(10 ** 400), True),            # minus a whole number of 401 digits is above minus infinity
+])
+def test_counts_are_compared_as_whole_numbers_when_they_are(buys, sells, flagged) -> None:
+    odd = pair(txns={"h24": {"buys": buys, "sells": sells}})
+    flags = analyze_dexscreener(odd, [odd])[0]
+    assert ("Sells heavily outpacing buys — distribution underway." in flags) is flagged
+
+
+def test_what_a_command_prints_as_json_is_json(monkeypatch, capsys) -> None:
+    """A label copied from a source as it came (a token symbol that was the number
+    infinity) used to be printed as `Infinity`, which no JSON parser has to accept."""
+    from memecheck.common.format import json_safe
+
+    assert json_safe({"a": float("inf"), "b": [float("nan"), 1.5, {"c": float("-inf")}], "d": "x", "e": 10 ** 400}) == {
+        "a": None, "b": [None, 1.5, {"c": None}], "d": "x", "e": 10 ** 400}
+    odd = pair(quoteToken={"symbol": float("inf")}, dexId=float("nan"), baseToken={"symbol": float("-inf")})
+    monkeypatch.setattr(scanner_runner, "fetch_dex_pairs", lambda a, c=None: found(odd))
+    monkeypatch.setattr(scanner_runner, "fetch_rugcheck", lambda a: rug_report(score_normalised=float("inf"), score=float("nan")))
+    monkeypatch.setattr(cli, "run_token", scanner_runner.run_token)
+    with pytest.raises(SystemExit):
+        cli.main(["scan", SOL, "--json"])
+    printed = capsys.readouterr().out
+    assert "Infinity" not in printed and "NaN" not in printed
+    payload = json.loads(printed, parse_constant=lambda name: pytest.fail(f"{name} in the output"))
+    assert payload["sources"]["dexscreener"]["metrics"]["quote_symbol"] is None
+    # ... and so is what the function hands back to a caller
+    result, _code = scanner_runner.run_token(SOL, as_json=True)
+    assert result["sources"]["dexscreener"]["metrics"]["quote_symbol"] is None
+    json.dumps(result, allow_nan=False)

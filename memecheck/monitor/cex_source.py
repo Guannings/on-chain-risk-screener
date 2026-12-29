@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Optional, Union
 
 from memecheck.common.cex_health import fetch_cex_ticker, funding_pct
-from memecheck.common.format import number
+from memecheck.common.format import held, raw_measure
 from memecheck.monitor.source import SourceGap
 
 
@@ -102,45 +102,50 @@ class CexPerpPollSource:
         return self._event_from_ticker(ticker)
 
     def _event_from_ticker(self, t: dict[str, Any]) -> Optional[CexPerpEvent]:
-        def _f(x: Any) -> Optional[float]:
-            return number(x)       # finite numbers only: nan, inf and oversized integers are "not there"
-
-        mark = _f(t.get("markPrice"))
-        index = _f(t.get("indexPrice"))
-        if mark is None or mark <= 0:
+        # Every figure is read the way 0.7.2 read it and `cex-check` reads it: `true`
+        # is 1 and 1e999 is infinite. The rules compare these figures with
+        # thresholds, and a mark price of 1e999 or an open interest of `true` raised
+        # an alert then; read as "not a number" it would raise none.
+        mark = raw_measure(t.get("markPrice"))
+        if mark is None or mark <= 0:           # nothing, text, not-a-number, zero or below: no reading
             self._fail("missing or zero mark price")
             return None
 
+        index = raw_measure(t.get("indexPrice"))
         funding_8h_pct = funding_pct(t.get("fundingRate"), mark)
         funding_next_pct = funding_pct(t.get("fundingRatePrediction"), mark)
 
+        # What a rule compares once with a threshold is held within a printable
+        # range (`held`; infinity over infinity is nothing, and comes out as None).
         basis_pct = (
-            ((mark - index) / index * 100) if (index is not None and index > 0) else None
+            held((mark - index) / index * 100) if (index is not None and index > 0) else None
         )
 
-        vol24 = _f(t.get("vol24h"))
-        vol_usd = vol24 * mark if vol24 is not None else None
-        oi = _f(t.get("openInterest"))
-        oi_usd = oi * mark if oi is not None else None
+        vol24 = raw_measure(t.get("vol24h"))
+        vol_usd = held(vol24 * mark) if vol24 is not None else None
+        # The open interest is not held: the rule divides it by the first reading's,
+        # and an infinite figure has to stay one for that division to come out as it did.
+        oi = raw_measure(t.get("openInterest"))
+        oi_usd = raw_measure(oi * mark) if oi is not None else None
 
-        bid = _f(t.get("bid"))
-        ask = _f(t.get("ask"))
+        bid = raw_measure(t.get("bid"))
+        ask = raw_measure(t.get("ask"))
         spread_bps = (
-            ((ask - bid) / mark * 10_000) if (bid is not None and ask is not None) else None
+            held((ask - bid) / mark * 10_000) if (bid is not None and ask is not None) else None
         )
 
         return CexPerpEvent(
             ts=time.time(),
             symbol=self._symbol,
-            mark=mark,
-            index=index,
+            mark=held(mark) or 0.0,
+            index=held(index),
             funding_per_8h_pct=funding_8h_pct,
             funding_next_pct=funding_next_pct,
             basis_pct=basis_pct,
             vol_24h_usd=vol_usd,
             open_interest_usd=oi_usd,
             spread_bps=spread_bps,
-            change_24h_pct=_f(t.get("change24h")),
+            change_24h_pct=held(t.get("change24h")),
         )
 
     async def stream(self) -> AsyncIterator[Union[CexPerpEvent, SourceGap]]:

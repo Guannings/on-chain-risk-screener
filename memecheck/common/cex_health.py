@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from memecheck.common.format import fmt_num, measure, raw_measure
+from memecheck.common.format import fmt_num, held, measure, raw_measure
 from memecheck.common.funding import _kraken_perp_symbol
 from memecheck.common.http import get_json
 
@@ -65,8 +65,7 @@ def fetch_cex_ticker(symbol: str) -> Optional[dict[str, Any]]:
 
 def _f(x: Any) -> Optional[float]:
     """Bound a final result for display. Never clip the operands of a ratio."""
-    value = measure(x)
-    return None if value is None else max(-1e15, min(1e15, value))
+    return held(x)
 
 
 def funding_pct(rate: Any, mark: Optional[float]) -> Optional[float]:

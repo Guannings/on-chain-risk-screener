@@ -94,6 +94,13 @@ class BacktestReport:
     tolerance_seconds: float = DEFAULT_TOLERANCE_SECONDS
 
 
+def _dumps(payload: Any, **kwargs: Any) -> str:
+    """json.dumps with floats that are not finite as null, so that what is printed is JSON."""
+    from memecheck.common.format import json_safe
+
+    return json.dumps(json_safe(payload), allow_nan=False, **kwargs)
+
+
 def _load_tape(path: Path) -> list[LiquidityEvent]:
     events: list[LiquidityEvent] = []
     with path.open("r", newline="", encoding="utf-8") as f:
@@ -361,7 +368,7 @@ def run_corpus_cli(
         print(f"backtest: no <event>/tape.csv + labels.csv pairs under {root}", file=sys.stderr)
         return 3
     if as_json:
-        print(json.dumps({
+        print(_dumps({
             "corpus": str(root),
             "tolerance_seconds": DEFAULT_TOLERANCE_SECONDS,
             "events": [e.__dict__ for e in events],
@@ -466,7 +473,7 @@ def run_backtest_cli(
     report = replay(tape, config=config, labels=labels)
 
     if as_json:
-        print(json.dumps({
+        print(_dumps({
             "tape": str(p),
             "labels": str(labels_path) if labels_path else None,
             "ticks": report.ticks,

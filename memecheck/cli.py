@@ -18,6 +18,7 @@ import math
 import sys
 from typing import Any, Optional
 
+from memecheck.common.format import json_safe
 from memecheck.common.liquidation import liq_report, liq_report_dict
 from memecheck.scanner.runner import run_token
 
@@ -563,7 +564,7 @@ def _run_scan(args: argparse.Namespace) -> int:
         if not args.as_json:
             print(f"\n  ↻ --check-deployer: {_DEPLOYER_OFF}")
     if args.as_json:
-        print(json.dumps(result, indent=2, default=str))
+        print(_dumps(result, indent=2, default=str))
     return code
 
 
@@ -607,7 +608,7 @@ def _run_calc(args: argparse.Namespace) -> int:
         print(f"calc: {problem}", file=sys.stderr)
         return 3
     if args.as_json:
-        print(json.dumps(liq_report_dict(args.liq, args.lev), indent=2))
+        print(_dumps(liq_report_dict(args.liq, args.lev), indent=2))
     else:
         liq_report(args.liq, args.lev)
     return 0
@@ -731,7 +732,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         payload = plan_to_dict(plan)
         if funding_note or funding_extra:
             payload["funding_resolution"] = {"note": funding_note, **funding_extra}
-        print(json.dumps(payload, indent=2, default=str))
+        print(_dumps(payload, indent=2, default=str))
     else:
         if funding_note:
             print(f"  ↻ {funding_note}")
@@ -767,7 +768,6 @@ def _run_prep(args: argparse.Namespace) -> int:
     """
     from memecheck.common.position import (
         DEFAULT_SPOT_FEE_BPS,
-        SpotPositionTooLarge,
         compute_plan,
         format_plan,
         plan_to_dict,
@@ -813,14 +813,12 @@ def _run_prep(args: argparse.Namespace) -> int:
 
     try:
         plan = _plan()
-    except SpotPositionTooLarge as e:
-        # No plan can be made, and the token is scanned all the same: up to 0.7.2
-        # the scan always ran, and a honeypot must not go unreported because the
-        # stop was tight.
-        return _prep_scan_without_plan(args, str(e))
     except ValueError as e:
-        print(f"prep: {e}", file=sys.stderr)
-        return 3
+        # No plan can be made (the purchase would be larger than the account, the
+        # stop is on the wrong side for a spot purchase, a number cannot be used).
+        # The token is scanned all the same: up to 0.7.2 the scan always ran, and a
+        # honeypot must not go unreported because of the numbers typed next to it.
+        return _prep_scan_without_plan(args, str(e))
 
     # ----- Step 2: run scan with buy_size = plan's notional --------------
     if not args.as_json:
@@ -901,7 +899,7 @@ def _run_prep(args: argparse.Namespace) -> int:
                     "note": funding_note, **funding_extra
                 }
             out["plan"] = plan_dict
-        print(json.dumps(out, indent=2, default=str))
+        print(_dumps(out, indent=2, default=str))
         return _combined_exit_code(scan_exit, plan, refuse)
 
     # Human-readable: print the gating banner, then plan if not refused.
@@ -963,10 +961,31 @@ def _run_prep(args: argparse.Namespace) -> int:
     return _combined_exit_code(scan_exit, plan, refuse=False)
 
 
+def _asked_size(args: argparse.Namespace) -> Optional[float]:
+    """The position the risk and the stop ask for, or None when the numbers give none.
+
+    It is the size 0.7.2 planned and simulated the purchase at, whatever it was.
+    A size that is not a positive number is handed on as it is: the scan then
+    lists the price impact as not checked.
+    """
+    from memecheck.common.position import asked_notional
+
+    try:
+        return float(asked_notional(args.account, args.risk, args.entry, args.stop))
+    except (ZeroDivisionError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def _finite_or_zero(x: Any) -> float:
+    return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) else 0.0
+
+
 def _prep_scan_without_plan(args: argparse.Namespace, why: str) -> int:
-    """`prep` when the spot purchase asked for is larger than the account.
+    """`prep` when no plan can be made from the numbers given.
 
     The scan runs and its verdict is reported; then the reason there is no plan.
+    The purchase is simulated at the size the risk and the stop ask for, as 0.7.2
+    simulated it, so a price-impact flag it raised is raised here too.
     Exit code: 2 when the scan refuses the token (honeypot, HARD PASS), 3 when it
     found no pool or has nothing worse to say (no plan could be made), 1 when it
     raised flags.
@@ -979,7 +998,7 @@ def _prep_scan_without_plan(args: argparse.Namespace, why: str) -> int:
         args.address.strip(),
         forced_chain=args.chain,
         as_json=args.as_json,
-        buy_size_usd=None,
+        buy_size_usd=_asked_size(args),
         max_slippage_pct=5.0,
         fee_bps_override=None,
     )
@@ -1000,26 +1019,26 @@ def _prep_scan_without_plan(args: argparse.Namespace, why: str) -> int:
     else:
         code = scan_exit if scan_exit in (1, 2) else 3
 
-    risk_usd = args.account * (args.risk / 100.0)
+    account, entry, stop = (_finite_or_zero(x) for x in (args.account, args.entry, args.stop))
     _log_journal_safely(
         venue="dex",
         symbol_or_addr=args.address.strip(),
-        side="long" if args.stop < args.entry else "short",
-        account_usd=args.account,
-        entry_price=args.entry,
-        stop_price=args.stop,
+        side="long" if stop < entry else "short",
+        account_usd=account,
+        entry_price=entry,
+        stop_price=stop,
         leverage=1.0,
         position_notional_usd=0.0,
-        risk_usd=risk_usd,
+        risk_usd=account * _finite_or_zero(args.risk) / 100.0,
         verdict=verdict,
         refused=True,
         forced=False,
         funding_per_8h_pct=None,
-        notes="no plan: the spot purchase asked for is larger than the account",
+        notes=f"no plan: {why}"[:200],
     )
 
     if args.as_json:
-        print(json.dumps({
+        print(_dumps({
             "scan": scan_result,
             "verdict": verdict,
             "gate": {
@@ -1047,6 +1066,87 @@ def _prep_scan_without_plan(args: argparse.Namespace, why: str) -> int:
     print(f"   {why}")
     print(bar)
     return code
+
+
+def _print_cex_screen(
+    symbol: str, side: str, notes: list[str], flags: list[str], not_checked: list[str], verdict: str
+) -> None:
+    print("\n========== STEP 1/2 — CEX health check ==========")
+    print(f"\n########## cex-check: {symbol.upper()} perp ##########")
+    print(f"  Side: {side.upper()} (inferred from entry/stop)")
+    print("\n--- Market ---")
+    for n in notes:
+        print(f"  {n}")
+    print("\n================ RED FLAGS ================")
+    if flags:
+        for f in flags:
+            print(f"  [!] {f}")
+    else:
+        print("  (none)")
+    if not_checked:
+        print("\n================ NOT CHECKED ================")
+        for item in not_checked:
+            print(f"  [?] {item}")
+    print(f"\nVerdict: {verdict}")
+
+
+def _cex_prep_without_plan(
+    args: argparse.Namespace, side: str, flags: list[str], notes: list[str], metrics: dict[str, Any],
+    not_checked: list[str], verdict: str, why: str,
+) -> int:
+    """`cex-prep` when no plan can be made from the numbers given: the screen is still reported.
+
+    Exit code: 2 for HARD PASS, 1 for RISKY, otherwise 3 (no plan could be made).
+    """
+    is_hard_pass = verdict.startswith("HARD PASS")
+    code = 2 if is_hard_pass else (1 if verdict.startswith("RISKY") else 3)
+    account, entry, stop = (_finite_or_zero(x) for x in (args.account, args.entry, args.stop))
+    _log_journal_safely(
+        venue="cex",
+        symbol_or_addr=args.symbol.upper(),
+        side=side,
+        account_usd=account,
+        entry_price=entry,
+        stop_price=stop,
+        leverage=_finite_or_zero(args.leverage) or 1.0,
+        position_notional_usd=0.0,
+        risk_usd=account * _finite_or_zero(args.risk) / 100.0,
+        verdict=verdict,
+        refused=True,
+        forced=False,
+        funding_per_8h_pct=None,
+        notes=f"no plan: {why}"[:200],
+    )
+    if args.as_json:
+        print(_dumps({
+            "cex_check": {
+                "symbol": args.symbol.upper(), "side": side, "metrics": metrics, "flags": flags,
+                "not_checked": not_checked, "verdict": verdict,
+            },
+            "gate": {
+                "refused": True,
+                "reason": "HARD PASS" if is_hard_pass else "no plan could be made",
+                "force": args.force,
+                "not_checked": not_checked,
+                "no_plan": why,
+            },
+        }, indent=2, default=str))
+        return code
+    _print_cex_screen(args.symbol, side, notes, flags, not_checked, verdict)
+    bar = "=" * 60
+    print()
+    print(bar)
+    print("⛔ NO PLAN")
+    if is_hard_pass:
+        print("   The screen above says HARD PASS.")
+    print(f"   {why}")
+    print(bar)
+    return code
+
+
+def _dumps(payload: Any, **kwargs: Any) -> str:
+    """json.dumps of what a command prints, with floats that are not finite as null."""
+    return json.dumps(json_safe(payload), allow_nan=False, **kwargs)
 
 
 def _log_journal_safely(**kwargs: Any) -> None:
@@ -1089,7 +1189,7 @@ def _run_journal(args: argparse.Namespace) -> int:
             path=p,
         )
     if args.as_json:
-        print(json.dumps(
+        print(_dumps(
             [{
                 "id": e.id, "iso_ts": e.iso_ts, "venue": e.venue,
                 "symbol_or_addr": e.symbol_or_addr, "side": e.side,
@@ -1204,7 +1304,7 @@ def _run_sweep(args: argparse.Namespace) -> int:
     frontier = pareto_frontier(points)
 
     if args.as_json:
-        print(json.dumps({
+        print(_dumps({
             "tape": args.tape,
             "labels": args.labels,
             "grid": {
@@ -1258,7 +1358,7 @@ def _run_cex_check(args: argparse.Namespace) -> int:
             f"(symbol not listed or fetch failed)"
         )
         if args.as_json:
-            print(json.dumps({"error": msg, "symbol": args.symbol.upper()}, indent=2))
+            print(_dumps({"error": msg, "symbol": args.symbol.upper()}, indent=2))
         else:
             print(f"cex-check: {msg}", file=sys.stderr)
         return 3
@@ -1268,7 +1368,7 @@ def _run_cex_check(args: argparse.Namespace) -> int:
     verdict = make_cex_verdict(flags, not_checked)
 
     if args.as_json:
-        print(json.dumps(
+        print(_dumps(
             {
                 "symbol": args.symbol.upper(),
                 "side": args.side,
@@ -1369,8 +1469,9 @@ def _run_cex_prep(args: argparse.Namespace) -> int:
             mmr_schedule=_kraken_schedule("kraken-futures", args.symbol),
         )
     except ValueError as e:
-        print(f"cex-prep: {e}", file=sys.stderr)
-        return 3
+        # No plan can be made. The screen has run: its verdict is reported all the
+        # same (up to 0.7.2 it always was), and a HARD PASS is still exit code 2.
+        return _cex_prep_without_plan(args, side, flags, notes, metrics, not_checked, verdict, str(e))
 
     is_hard_pass = verdict.startswith("HARD PASS")
     is_risky = verdict.startswith("RISKY")
@@ -1419,27 +1520,11 @@ def _run_cex_prep(args: argparse.Namespace) -> int:
         if not refuse:
             out["plan"] = plan_to_dict(plan)
             out["plan"]["funding_resolution"] = {"note": funding_note}
-        print(json.dumps(out, indent=2, default=str))
+        print(_dumps(out, indent=2, default=str))
         return _combined_exit_code(exit_code_for_cex(verdict), plan, refuse)
 
     # Human-readable mode.
-    print(f"\n========== STEP 1/2 — CEX health check ==========")
-    print(f"\n########## cex-check: {args.symbol.upper()} perp ##########")
-    print(f"  Side: {side.upper()} (inferred from entry/stop)")
-    print("\n--- Market ---")
-    for n in notes:
-        print(f"  {n}")
-    print("\n================ RED FLAGS ================")
-    if flags:
-        for f in flags:
-            print(f"  [!] {f}")
-    else:
-        print("  (none)")
-    if not_checked:
-        print("\n================ NOT CHECKED ================")
-        for item in not_checked:
-            print(f"  [?] {item}")
-    print(f"\nVerdict: {verdict}")
+    _print_cex_screen(args.symbol, side, notes, flags, not_checked, verdict)
 
     bar = "=" * 60
     n_open = len(not_checked)

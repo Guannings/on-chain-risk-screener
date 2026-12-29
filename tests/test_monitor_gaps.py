@@ -1293,18 +1293,35 @@ def test_a_push_that_failed_is_tried_again_and_the_other_channels_are_left_alone
     assert bad.attempts == 3 and bad.delivered == [(ACTION_EXECUTE, KIND_CRITICAL_FLOOR)]
     assert (stats.messages_sent, stats.retries, stats.executes_fired) == (1, 2, 6)
     sent = [r for r in audit_records(tmp_path / "run.jsonl") if r["kind"] == "dispatch"]
-    assert [r["tick"] for r in sent] == [11, 12, 14]    # then nothing: every channel has it
+    assert [r["tick"] for r in sent] == [11, 12, 13]    # then nothing: every channel has it
     assert [r.get("retry_for") for r in sent] == [None, ["failing"], ["failing"]]
     assert [[c["channel"] for c in r["results"]] for r in sent] == [["recording", "failing"], ["failing"], ["failing"]]
     assert [r["results"][-1]["ok"] for r in sent] == [False, False, True]
 
 
-def test_a_channel_that_never_delivers_backs_off_between_attempts() -> None:
+def test_a_channel_that_never_delivers_is_tried_on_every_poll_as_it_was() -> None:
     good, dead = Recording(), Failing(fail_first=10 ** 9)
     stats = asyncio.run(run_monitor(Scripted(under_the_floor_tape()[:40]), decider=Decider(),
                                     alerts=ImmediateDispatcher([good, dead]), print_each_tick=False))
-    assert stats.executes_fired == 30 and dead.attempts == 5  # at +0, 5, 15, 35 and 75 s
-    assert len(good.sent) == 1 and (stats.messages_sent, stats.retries) == (1, 4)
+    assert stats.executes_fired == 30 == dead.attempts          # one try per poll, as 0.7.2 made
+    assert len(good.sent) == 1 and (stats.messages_sent, stats.retries) == (1, 29)
+
+
+@pytest.mark.parametrize("down_for, alert_for", [(4, 6), (5, 6), (1, 2), (7, 9), (3, 3)])
+def test_an_alert_gets_through_on_the_first_poll_after_the_channel_is_back(down_for, alert_for) -> None:
+    """The fourth review's case: the push channel is down for the first polls of an alert
+    that holds a little longer. 0.7.2 sent on every poll, so it delivered on the first poll
+    after the channel came back. A wait that doubled between tries delivered later, or (down
+    for four polls, alert for six) not at all."""
+    bad = Failing(fail_first=down_for)
+    tape = under_the_floor_tape()[:10 + alert_for] + [reading(500.0 + 5 * i, 1000.0) for i in range(6)]
+    stats = asyncio.run(run_monitor(Scripted(tape), decider=Decider(),
+                                    alerts=ImmediateDispatcher([bad]), print_each_tick=False))
+    if down_for < alert_for:
+        assert bad.delivered == [(ACTION_EXECUTE, KIND_CRITICAL_FLOOR)]
+        assert bad.attempts == down_for + 1 and stats.retries == down_for      # one try per poll, then it has it
+    else:
+        assert bad.delivered == [] and bad.attempts == alert_for               # tried on every poll it held
 
 
 def test_an_alert_that_went_away_owes_nothing() -> None:
@@ -1729,16 +1746,103 @@ def test_exchange_figures_that_are_not_numbers_are_left_out(monkeypatch) -> None
            "change24h": {}}
     ev = src._event_from_ticker(odd)
     assert ev.mark == 2.0
-    assert (ev.index, ev.basis_pct, ev.vol_24h_usd, ev.open_interest_usd, ev.spread_bps,
-            ev.change_24h_pct) == (None,) * 6
+    assert (ev.index, ev.basis_pct, ev.spread_bps, ev.change_24h_pct) == (None,) * 4
+    # read as 0.7.2 read them: an infinite volume is shown as a very large one, `true` is 1
+    assert (ev.vol_24h_usd, ev.open_interest_usd) == (1e15, 2.0)
     # The funding rate is compared with a threshold, so a rate too large to hold is a huge
     # rate, as `cex-check` reads it and as 0.7.2 alerted on it. Not-a-number is still no rate.
     assert ev.funding_per_8h_pct == ev.funding_next_pct == 1e15  # capped after conversion
     quiet = src._event_from_ticker({**odd, "fundingRate": nan, "fundingRatePrediction": "x"})
     assert (quiet.funding_per_8h_pct, quiet.funding_next_pct) == (None, None)
-    for bad_mark in (nan, float("inf"), 10 ** 400, 0, -1, "x", None, True):
+    # no mark price, or one that is zero, below zero, text or not-a-number: the poll gave no reading
+    for bad_mark in (nan, 0, -1, "x", None, False, float("-inf"), "-1e999", [], {}):
         assert src._event_from_ticker({"symbol": "PF_XRPUSD", "markPrice": bad_mark}) is None, bad_mark
-    assert errors == ["poll error: missing or zero mark price"] * 8
+    assert errors == ["poll error: missing or zero mark price"] * 10
+    # `true` and a price beyond any float are read as `cex-check` reads them and as 0.7.2 did
+    # (1, and infinite), because the alert 0.7.2 raised on them must not be lost
+    one = src._event_from_ticker({**odd, "markPrice": True, "indexPrice": 2.0})
+    assert (one.mark, one.basis_pct) == (1.0, -50.0)
+    for huge in (float("inf"), "1e999", 10 ** 400):
+        beyond = src._event_from_ticker({"symbol": "PF_XRPUSD", "markPrice": huge, "indexPrice": 2.0,
+                                         "fundingRate": 0.01, "openInterest": 5.0, "vol24h": 0, "bid": 1, "ask": 2})
+        assert (beyond.mark, beyond.basis_pct) == (1e15, 1e15), huge          # shown within bounds
+        assert (beyond.funding_per_8h_pct, beyond.spread_bps) == (0.0, 0.0)
+        assert beyond.open_interest_usd == float("inf") and beyond.vol_24h_usd is None    # 0 times infinity
+        assert cex_decision([beyond]).kind == "basis_premium"
+
+
+def as_0_7_2_read_the_ticker(ticker: dict) -> Optional[CexPerpEvent]:
+    """The figures 0.7.2's `_event_from_ticker` made of a ticker, its arithmetic copied."""
+    def f(x):
+        try:
+            return float(x) if x is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    mark, index, oi = f(ticker.get("markPrice")), f(ticker.get("indexPrice")), f(ticker.get("openInterest"))
+    rate = f(ticker.get("fundingRate"))
+    if mark is None or mark <= 0:
+        return None                                  # "poll error: missing or zero mark price"
+    return CexPerpEvent(
+        ts=0.0, symbol="XRP", mark=mark, index=index,
+        funding_per_8h_pct=(rate / mark) * 8 * 100 if rate is not None else None, funding_next_pct=None,
+        basis_pct=((mark - index) / index * 100) if (index is not None and index > 0) else None,
+        vol_24h_usd=None, open_interest_usd=oi * mark if oi is not None else None, spread_bps=None,
+        change_24h_pct=None,
+    )
+
+
+ODD_FIGURES = (True, False, "1e999", "-1e999", float("inf"), float("-inf"), float("nan"), "x", None, 0, -5.0,
+               1e300, 1e308, 9e14, 2e15, 5.0, 40_000.0, 100_000.0)
+
+
+@pytest.mark.parametrize("field", ["markPrice", "indexPrice", "openInterest", "fundingRate"])
+def test_cex_watch_alerts_on_every_odd_figure_0_7_2_alerted_on(monkeypatch, field) -> None:
+    """The fourth review: an index of `true` and an open interest of true, false or 1e999
+    no longer alerted, because these figures were read as "not a number". Every odd value,
+    on the first reading or the second, now against what 0.7.2 made of the same two tickers."""
+    normal = {"symbol": "PF_XRPUSD", "markPrice": 2.0, "indexPrice": 2.0, "openInterest": 50_000.0,
+              "fundingRate": 0.0}
+    src, _errors = exchange_source(monkeypatch, [normal])
+    compared = alerted = 0
+
+    def readings(read, tickers) -> list:
+        """What a version's rules see: a poll without a usable mark price is skipped by both."""
+        events = [read(t) for t in tickers]
+        return [ev for ev in events if ev is not None and ev.mark is not None and ev.mark > 0]
+
+    for first in ODD_FIGURES + ("normal",):
+        for second in ODD_FIGURES + ("normal",):
+            tickers = [normal if value == "normal" else {**normal, field: value} for value in (first, second)]
+            old = cex_decision(readings(as_0_7_2_read_the_ticker, tickers))
+            new = cex_decision(readings(src._event_from_ticker, tickers))
+            compared += 1
+            if old.action == ACTION_ALERT:
+                alerted += 1
+                assert new.action == ACTION_ALERT, (field, first, second, old.reason)
+                assert set((old.kind or "").split("+")) <= set((new.kind or "").split("+")), (field, first, second)
+    assert compared == 361 and alerted > 0
+
+
+def test_an_open_interest_beyond_any_market_is_divided_as_it_is_and_shown_within_bounds(monkeypatch) -> None:
+    normal = {"symbol": "PF_XRPUSD", "markPrice": 2.0, "indexPrice": 2.0, "openInterest": 50_000.0}
+    src, _errors = exchange_source(monkeypatch, [normal])
+    first, then = src._event_from_ticker({**normal, "openInterest": "1e999"}), src._event_from_ticker(normal)
+    assert first.open_interest_usd == float("inf")
+    # from an infinite first reading everything after is a fall of 100%: an alert, as it was
+    fall = cex_decision([first, then])
+    assert fall.action == ACTION_ALERT and fall.kind == "oi_drop" and fall.metrics["oi_delta_pct"] == -100.0
+    # also when the later figure is very large itself (held to 1e15 first, the two would differ by 10%)
+    assert cex_decision([first, src._event_from_ticker({**normal, "openInterest": 4.5e14})]).kind == "oi_drop"
+    # infinity after infinity is no change that can be worked out: no alert, as it was, and no figure
+    same = cex_decision([first, first])
+    assert same.action == ACTION_NONE and same.metrics["oi_delta_pct"] is None
+    # what is shown and logged is a number
+    assert fall.metrics["open_interest_usd"] == 100_000.0 and same.metrics["open_interest_usd"] == 1e15
+    down = cex_decision([then, src._event_from_ticker({**normal, "openInterest": "-1e999"})])
+    assert down.action == ACTION_ALERT and down.metrics["oi_delta_pct"] == -1e15
+    assert "open interest dropped -1000000000000000% vs baseline" in down.reason
+    assert cex_runner._ce_to_le(first).liquidity_usd == 1e15
 
 
 # ----------------------------- the limit on polls ---------------------------
@@ -1942,7 +2046,7 @@ def test_large_mark_does_not_mask_extreme_funding(monkeypatch) -> None:
     assert cex_decision([event]).action == ACTION_ALERT
 
 
-def test_retries_follow_elapsed_time_and_stop_after_recovery() -> None:
+def test_exchange_retries_are_on_every_poll_and_stop_once_delivered() -> None:
     class Timed(Failing):
         def __init__(self):
             super().__init__(fail_first=3)
@@ -1959,21 +2063,61 @@ def test_retries_follow_elapsed_time_and_stop_after_recovery() -> None:
     stats = asyncio.run(cex_runner.run_cex_monitor(
         Scripted(events), alerts=ImmediateDispatcher([healthy, failing]), print_each_tick=False,
     ))
-    assert failing.times == [0, 5.1, 15.2, 35.3, 300]
+    # the first send and a retry on each of the next three polls; it has it then, and
+    # hears nothing more until the regular repeat five minutes after the first send
+    assert failing.times == [0, 1, 4.9, 5.1, 300]
     assert len(healthy.sent) == 2 and (stats.messages_sent, stats.retries) == (2, 3)
+
+
+@pytest.mark.parametrize("seen_by", ["the next poll", "the end of the run"])
+def test_an_error_inside_a_background_retry_is_not_swallowed(seen_by) -> None:
+    """A retry runs beside the polling. If it breaks (here: the log cannot be written),
+    the watch must end with that error, as it did when every send was waited for, and
+    not carry on with a log that is no longer being written."""
+    class BrokenLog:
+        def write(self, kind: str, payload: dict) -> None:
+            if "retry_for" in payload:
+                raise OSError("disk full")
+
+    class Counts:
+        messages_sent = retries = 0
+
+    async def check() -> None:
+        sender = alert_mod.AlertSender(ImmediateDispatcher([Failing(fail_first=10 ** 9)]), stats=Counts(),
+                                       audit=BrokenLog())
+        floor = Decision(ACTION_EXECUTE, "r", {}, KIND_CRITICAL_FLOOR)
+        await sender.offer(floor, reading(0.0, 400.0), 0.0, 1)          # the full send: failed, so it is owed
+        await sender.offer(floor, reading(5.0, 400.0), 5.0, 2)          # the retry, in the background, breaks
+        with pytest.raises(OSError, match="disk full"):
+            if seen_by == "the next poll":
+                await sender.offer(floor, reading(10.0, 400.0), 10.0, 3)
+            else:
+                await sender.finish()
+
+    asyncio.run(check())
 
 
 def test_a_late_retry_cannot_reopen_a_cleared_outage_or_overwrite_a_new_one() -> None:
     gate = AlertGate()
     blind = Decision(ACTION_ALERT, "r", {}, KIND_SOURCE_GAP)
+    assert gate.take_retry(blind) is None                        # nothing is owed yet
     assert gate.should_send(blind, 0)
-    gate.delivered(blind, [DispatchResult("bad", False, "")], 0)
-    old = gate.take_retry(blind, 5)
-    assert old is not None
+    gate.delivered(blind, [DispatchResult("bad", False, "")])
+    old = gate.take_retry(blind)
+    assert old is not None and old.channels == ["bad"]
+    assert gate.take_retry(blind) is None                        # one retry per alert is on its way at a time
     gate.forget(ACTION_ALERT, KIND_SOURCE_GAP)
-    gate.delivered(blind, [DispatchResult("bad", False, "")], 5, old)
+    gate.delivered(blind, [DispatchResult("bad", False, "")], old)
     assert not gate.owed(blind)
     assert gate.should_send(blind, 10)
-    gate.delivered(blind, [DispatchResult("new", False, "")], 10)
-    gate.delivered(blind, [DispatchResult("bad", True, "")], 5, old)
+    gate.delivered(blind, [DispatchResult("new", False, "")])
+    gate.delivered(blind, [DispatchResult("bad", True, "")], old)
     assert gate.owed(blind) == ["new"]
+    # a retry that failed leaves the debt, and the next poll may start another
+    new = gate.take_retry(blind)
+    gate.delivered(blind, [DispatchResult("new", False, "")], new)
+    assert gate.owed(blind) == ["new"] and gate.take_retry(blind) is not None
+    # with no repeat time every alert tick is a full send, so nothing is ever owed
+    every_tick = AlertGate(repeat_seconds=0)
+    every_tick.delivered(blind, [DispatchResult("bad", False, "")])
+    assert every_tick.owed(blind) == [] and every_tick.take_retry(blind) is None

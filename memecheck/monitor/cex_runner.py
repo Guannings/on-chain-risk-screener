@@ -21,6 +21,7 @@ from memecheck.common.cex_health import (
     ELEVATED_FUNDING_PER_8H_PCT,
     EXTREME_FUNDING_PER_8H_PCT,
 )
+from memecheck.common.format import held, raw_measure
 from memecheck.monitor.action.alert import AlertDispatcher, AlertSender
 from memecheck.monitor.audit import AuditLogger
 from memecheck.monitor.cex_source import CexPerpEvent, CexPerpPollSource
@@ -76,7 +77,9 @@ class CexState:
         base = self.baseline.open_interest_usd
         if base is None or base <= 0 or cur.open_interest_usd is None:
             return None
-        return (cur.open_interest_usd / base - 1.0) * 100.0
+        # Either figure can be infinite (an open interest of 1e999). The result is
+        # then infinite, or nothing at all (infinity over infinity), as in 0.7.2.
+        return raw_measure((cur.open_interest_usd / base - 1.0) * 100.0)
 
 
 def _decide_cex(state: CexState, side: Optional[str] = None) -> Decision:
@@ -96,9 +99,9 @@ def _decide_cex(state: CexState, side: Optional[str] = None) -> Decision:
     metrics["mark"] = cur.mark
     metrics["funding_per_8h_pct"] = cur.funding_per_8h_pct
     metrics["basis_pct"] = cur.basis_pct
-    metrics["open_interest_usd"] = cur.open_interest_usd
-    oi_delta = state.oi_delta_pct()
-    metrics["oi_delta_pct"] = oi_delta
+    metrics["open_interest_usd"] = held(cur.open_interest_usd)
+    oi_delta = state.oi_delta_pct()         # compared as it is; shown held within a printable range
+    metrics["oi_delta_pct"] = held(oi_delta)
 
     reasons: list[str] = []
     kinds: list[str] = []   # which rules fired; the alert gate tells alerts apart by it
@@ -130,7 +133,7 @@ def _decide_cex(state: CexState, side: Optional[str] = None) -> Decision:
 
     if oi_delta is not None and oi_delta <= -OI_DROP_FLAG_PCT:
         reasons.append(
-            f"open interest dropped {oi_delta:.0f}% vs baseline (positioning unwind)"
+            f"open interest dropped {held(oi_delta):.0f}% vs baseline (positioning unwind)"
         )
         kinds.append("oi_drop")
 
@@ -209,7 +212,7 @@ def _print_cex_tick(tick: int, ev: CexPerpEvent, dec: Decision) -> None:
         f"{_fmt_pct(ev.funding_per_8h_pct)} │ "
         f"{_fmt_pct(ev.basis_pct)} │ "
         f"{_fmt_usd_short(ev.vol_24h_usd)} │ "
-        f"{_fmt_usd_short(ev.open_interest_usd)} │ "
+        f"{_fmt_usd_short(held(ev.open_interest_usd))} │ "
         f"{_fmt_pct(dec.metrics.get('oi_delta_pct'))} │ "
         f"{tag}"
     )
@@ -230,7 +233,7 @@ def _ce_to_le(ev: CexPerpEvent) -> LiquidityEvent:
         base_reserve=0.0,
         quote_reserve=0.0,
         quote_price_usd=1.0,
-        liquidity_usd=ev.open_interest_usd or 0.0,
+        liquidity_usd=held(ev.open_interest_usd) or 0.0,
         price_usd=ev.mark,
         source=ev.source,
     )
@@ -319,7 +322,7 @@ async def run_cex_monitor(
                         "funding_per_8h_pct": ev.funding_per_8h_pct,
                         "basis_pct": ev.basis_pct,
                         "vol_24h_usd": ev.vol_24h_usd,
-                        "open_interest_usd": ev.open_interest_usd,
+                        "open_interest_usd": held(ev.open_interest_usd),
                     },
                     "decision": {
                         "action": dec.action,
