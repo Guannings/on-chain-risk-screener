@@ -4,7 +4,7 @@ All notable changes to memecheck. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## v0.8.0 — not yet released
+## v0.8.0 — 2026-12-29
 
 A correction release. An audit of 0.7.2 found that the result this project
 led with came from four test tapes joined into one so that time ran
