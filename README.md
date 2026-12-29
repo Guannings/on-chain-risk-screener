@@ -60,9 +60,7 @@ binary. Pick the column that matches the trade you're about to make:
 > four test tapes joined into one so that time ran backwards; `scan` used to
 > report "no red flags" when its data sources had not answered; and the
 > planner's margin table was not Kraken's. The full list is under
-> [Corrections](#corrections-version-080-december-2026). 0.8.0 is in this
-> repository; `pip install memecheck` still gives 0.7.2 until it is released
-> (`pip install git+https://github.com/Guannings/on-chain-risk-screener` gives this one).
+> [Corrections](#corrections-version-080-december-2026).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Guannings/on-chain-risk-screener/main/assets/architecture-layers.svg" alt="memecheck architecture: three input families (DEX, CEX perp, backtest tape, pure math) feed three shared engines (threshold analyzers, decider, position planner) that emit to stdout, audit log, trade journal, alert dispatcher, and exit codes." width="900">
@@ -78,9 +76,7 @@ pip install memecheck
 
 The package is on PyPI as
 [`memecheck`](https://pypi.org/project/memecheck/), zero runtime
-dependencies. Requires Python 3.9+. Until 0.8.0 is released there, this
-command installs 0.7.2, which this page no longer describes; the note at
-the top has the command for this version.
+dependencies. Requires Python 3.9+.
 
 Then walk the four lifecycles:
 
