@@ -70,8 +70,15 @@ def test_liquidity_vs_baseline_pct_growth() -> None:
 def test_liquidity_vs_baseline_handles_zero_baseline() -> None:
     s = MonitorState()
     s.add(_mk_event(ts=100, liq_usd=0.0))
-    s.add(_mk_event(ts=200, liq_usd=500.0))
     assert s.liquidity_vs_baseline_pct() is None  # avoid div-by-zero
+    # Since 0.8.0 the baseline is the first reading with liquidity in it: a watch
+    # started before the pool is funded measures from the moment it is.
+    s.add(_mk_event(ts=200, liq_usd=500.0))
+    assert s.baseline.ts == 200 and s.liquidity_vs_baseline_pct() == 0.0
+    s.add(_mk_event(ts=300, liq_usd=250.0))
+    assert s.baseline.ts == 200 and s.liquidity_vs_baseline_pct() == -50.0
+    s.add(_mk_event(ts=400, liq_usd=0.0))          # emptied later: the baseline stays
+    assert s.baseline.ts == 200 and s.liquidity_vs_baseline_pct() == -100.0
 
 
 # ----------------------------- windowed_delta_pct ------------------------

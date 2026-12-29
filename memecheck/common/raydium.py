@@ -136,7 +136,7 @@ def decode_raydium_pool(pool_address: str) -> Optional[RaydiumPool]:
         if v is not None:
             try:
                 return float(v)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
         raw_amt = bal.get("amount")
         if raw_amt is None:

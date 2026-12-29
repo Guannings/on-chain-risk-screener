@@ -6,7 +6,48 @@ No live network calls anywhere in the test suite.
 
 from __future__ import annotations
 
+import socket
+
 import pytest
+
+
+# --------------------------- isolation ------------------------------------
+
+
+class NetworkUsed(BaseException):
+    """Raised when a test opens a network connection.
+
+    Not an Exception on purpose: the code under test catches Exception around its HTTP
+    calls and reports "source unavailable", which would let a test that reaches the
+    network pass without anyone noticing.
+    """
+
+
+@pytest.fixture(autouse=True)
+def no_side_effects(tmp_path, monkeypatch):
+    """Every test runs without the network and without touching the home folder.
+
+    The trade journal's default file is moved into the test's own temporary folder (it
+    used to be the real ~/.memecheck/journal.sqlite, which the prep tests wrote to).
+    """
+    from memecheck.common import journal
+
+    monkeypatch.setattr(journal, "_DEFAULT_PATH", tmp_path / "home" / ".memecheck" / "journal.sqlite")
+
+    def refuse(self, address, *args, **kwargs):
+        raise NetworkUsed(f"a test tried to connect to {address!r}")
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def local_names_only(host, *args, **kwargs):
+        # A name lookup is already a packet on the wire.
+        if host not in (None, "", "localhost", "127.0.0.1", "::1"):
+            raise NetworkUsed(f"a test tried to look up {host!r}")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", local_names_only)
 
 
 # --------------------------- DexScreener fixtures -------------------------
@@ -124,6 +165,7 @@ def unavailable_rugcheck() -> dict:
 def clean_honeypot() -> dict:
     return {
         "honeypotResult": {"isHoneypot": False},
+        "simulationSuccess": True,
         "simulationResult": {"buyTax": 0.0, "sellTax": 0.0},
         "contractCode": {"openSource": True},
         "flags": [],
@@ -134,6 +176,7 @@ def clean_honeypot() -> dict:
 def honeypot_response() -> dict:
     return {
         "honeypotResult": {"isHoneypot": True, "honeypotReason": "Cannot sell"},
+        "simulationSuccess": True,
         "simulationResult": {"buyTax": 5.0, "sellTax": 99.0},
         "contractCode": {"openSource": False},
         "flags": ["High sell tax"],
@@ -144,6 +187,7 @@ def honeypot_response() -> dict:
 def high_tax_honeypot() -> dict:
     return {
         "honeypotResult": {"isHoneypot": False},
+        "simulationSuccess": True,
         "simulationResult": {"buyTax": 2.0, "sellTax": 25.0},
         "contractCode": {"openSource": True},
         "flags": [],

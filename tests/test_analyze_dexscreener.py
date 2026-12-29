@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import memecheck
 
 
@@ -44,3 +46,31 @@ def test_metrics_shape_is_stable(clean_dex_pairs) -> None:
         "buys_24h", "sells_24h", "age_hours", "liq_mc_ratio", "vol_liq_ratio",
     ):
         assert k in metrics
+
+
+def test_extreme_ratios_are_computed_before_limiting_the_reported_values(clean_dex_pairs) -> None:
+    import json
+
+    for cap in (float("inf"), "1e999", 10**400, 1e308):
+        pool = dict(clean_dex_pairs[0], liquidity={"usd": 1e305}, marketCap=cap)
+        flags, _, metrics = memecheck.analyze_dexscreener(pool, [pool])
+        assert any("Liq/MC" in f for f in flags)
+        assert 0 <= metrics["liq_mc_ratio"] <= 0.001
+        json.dumps(metrics, allow_nan=False)
+
+    pool = dict(clean_dex_pairs[0], liquidity={"usd": 1e301}, volume={"h24": 1e305})
+    flags, _, metrics = memecheck.analyze_dexscreener(pool, [pool])
+    assert metrics["vol_liq_ratio"] == pytest.approx(10000) and any("wash trading" in f for f in flags)
+
+
+def test_an_indeterminate_ratio_is_never_a_clean_check(clean_dex_pairs) -> None:
+    pool = dict(clean_dex_pairs[0], liquidity={"usd": "1e999"}, marketCap="1e999")
+    _, _, metrics = memecheck.analyze_dexscreener(pool, [pool])
+    assert metrics["liq_mc_ratio"] is None
+    assert any("market cap" in entry for entry in metrics["not_checked"])
+
+
+def test_pool_order_preserves_extreme_liquidity_differences() -> None:
+    from memecheck.common.sources import _liq_of
+
+    assert _liq_of({"liquidity": {"usd": "1e999"}}) > _liq_of({"liquidity": {"usd": 1e305}})

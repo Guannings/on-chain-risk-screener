@@ -21,16 +21,20 @@ from memecheck.common.cex_health import (
     ELEVATED_FUNDING_PER_8H_PCT,
     EXTREME_FUNDING_PER_8H_PCT,
 )
-from memecheck.monitor.action.alert import AlertDispatcher, DispatchResult
+from memecheck.common.format import held, raw_measure
+from memecheck.monitor.action.alert import AlertDispatcher, AlertSender
 from memecheck.monitor.audit import AuditLogger
 from memecheck.monitor.cex_source import CexPerpEvent, CexPerpPollSource
 from memecheck.monitor.decision import (
     ACTION_ALERT,
     ACTION_EXECUTE,
     ACTION_NONE,
+    KIND_SOURCE_GAP,
     Decision,
+    GapEpisode,
+    decide_gap,
 )
-from memecheck.monitor.source import LiquidityEvent
+from memecheck.monitor.source import LiquidityEvent, SourceGap
 
 
 # How much an OI drop counts as a flag.
@@ -39,9 +43,12 @@ OI_DROP_FLAG_PCT: float = 20.0    # >= 20% drop vs baseline triggers ALERT
 
 @dataclass
 class CexRunStats:
-    ticks: int = 0
-    alerts_fired: int = 0
+    ticks: int = 0                 # readings
+    gaps: int = 0                  # polls that gave no reading
+    alerts_fired: int = 0          # ticks (or gaps) whose decision was ALERT
     executes_fired: int = 0
+    messages_sent: int = 0         # of those, how many went out to the alert channels
+    retries: int = 0               # further tries on channels that had failed to deliver
     started_at: float = field(default_factory=time.time)
     last_event: Optional[CexPerpEvent] = None
     last_decision: Optional[Decision] = None
@@ -70,7 +77,9 @@ class CexState:
         base = self.baseline.open_interest_usd
         if base is None or base <= 0 or cur.open_interest_usd is None:
             return None
-        return (cur.open_interest_usd / base - 1.0) * 100.0
+        # Either figure can be infinite (an open interest of 1e999). The result is
+        # then infinite, or nothing at all (infinity over infinity), as in 0.7.2.
+        return raw_measure((cur.open_interest_usd / base - 1.0) * 100.0)
 
 
 def _decide_cex(state: CexState, side: Optional[str] = None) -> Decision:
@@ -90,43 +99,50 @@ def _decide_cex(state: CexState, side: Optional[str] = None) -> Decision:
     metrics["mark"] = cur.mark
     metrics["funding_per_8h_pct"] = cur.funding_per_8h_pct
     metrics["basis_pct"] = cur.basis_pct
-    metrics["open_interest_usd"] = cur.open_interest_usd
-    oi_delta = state.oi_delta_pct()
-    metrics["oi_delta_pct"] = oi_delta
+    metrics["open_interest_usd"] = held(cur.open_interest_usd)
+    oi_delta = state.oi_delta_pct()         # compared as it is; shown held within a printable range
+    metrics["oi_delta_pct"] = held(oi_delta)
 
     reasons: list[str] = []
+    kinds: list[str] = []   # which rules fired; the alert gate tells alerts apart by it
 
     f = cur.funding_per_8h_pct
     if f is not None and abs(f) >= EXTREME_FUNDING_PER_8H_PCT:
         reasons.append(
-            f"funding {f:+.3f}%/8h ({f*3*365:+.0f}% APY) is extreme"
+            f"funding {f:+.3f}%/8h ({f*3*365:+.0f}% a year, not compounded) is extreme"
         )
+        kinds.append("funding_extreme")
 
     if f is not None and side and abs(f) >= ELEVATED_FUNDING_PER_8H_PCT:
         if side == "long" and f > 0:
             reasons.append(
                 f"long pays {f*3:+.3f}%/day (elevated funding headwind)"
             )
+            kinds.append("funding_against_side")
         elif side == "short" and f < 0:
             reasons.append(
                 f"short pays {-f*3:+.3f}%/day (elevated funding headwind)"
             )
+            kinds.append("funding_against_side")
 
     b = cur.basis_pct
     if b is not None and abs(b) >= BASIS_BLOWOUT_PCT:
         kind = "premium" if b > 0 else "discount"
         reasons.append(f"basis {b:+.2f}% {kind} (mean-reversion risk)")
+        kinds.append(f"basis_{kind}")
 
     if oi_delta is not None and oi_delta <= -OI_DROP_FLAG_PCT:
         reasons.append(
-            f"open interest dropped {oi_delta:.0f}% vs baseline (positioning unwind)"
+            f"open interest dropped {held(oi_delta):.0f}% vs baseline (positioning unwind)"
         )
+        kinds.append("oi_drop")
 
     if reasons:
         return Decision(
             action=ACTION_ALERT,
             reason="; ".join(reasons),
             metrics=metrics,
+            kind="+".join(kinds),
         )
     return Decision(action=ACTION_NONE, reason=None, metrics=metrics)
 
@@ -196,10 +212,17 @@ def _print_cex_tick(tick: int, ev: CexPerpEvent, dec: Decision) -> None:
         f"{_fmt_pct(ev.funding_per_8h_pct)} │ "
         f"{_fmt_pct(ev.basis_pct)} │ "
         f"{_fmt_usd_short(ev.vol_24h_usd)} │ "
-        f"{_fmt_usd_short(ev.open_interest_usd)} │ "
+        f"{_fmt_usd_short(held(ev.open_interest_usd))} │ "
         f"{_fmt_pct(dec.metrics.get('oi_delta_pct'))} │ "
         f"{tag}"
     )
+
+
+# What an alert about a gap is formatted with when there has been no reading yet.
+_NO_READING = LiquidityEvent(
+    ts=0.0, base_reserve=0.0, quote_reserve=0.0, quote_price_usd=0.0,
+    liquidity_usd=0.0, price_usd=0.0, source="none",
+)
 
 
 def _ce_to_le(ev: CexPerpEvent) -> LiquidityEvent:
@@ -210,7 +233,7 @@ def _ce_to_le(ev: CexPerpEvent) -> LiquidityEvent:
         base_reserve=0.0,
         quote_reserve=0.0,
         quote_price_usd=1.0,
-        liquidity_usd=ev.open_interest_usd or 0.0,
+        liquidity_usd=held(ev.open_interest_usd) or 0.0,
         price_usd=ev.mark,
         source=ev.source,
     )
@@ -225,14 +248,67 @@ async def run_cex_monitor(
     header: str = "",
     max_ticks: Optional[int] = None,
     print_each_tick: bool = True,
+    alert_repeat_seconds: float = 300.0,
 ) -> CexRunStats:
     stats = CexRunStats()
     state = CexState()
+    sender = AlertSender(alerts, stats=stats, audit=audit, header=header,
+                         repeat_seconds=alert_repeat_seconds)
+    episode = GapEpisode()      # a stretch without readings, from its alert to its all-clear
+
+    async def _send(dec: Decision, shown: LiquidityEvent, now: float) -> None:
+        """Count the decision and offer it to the gate."""
+        if dec.action == ACTION_ALERT:
+            stats.alerts_fired += 1
+        elif dec.action == ACTION_EXECUTE:
+            stats.executes_fired += 1
+        await sender.offer(dec, shown, now, stats.ticks)
+
     try:
         async for ev in source.stream():
+            if isinstance(ev, SourceGap):
+                # No reading from the exchange. Logged every time; an alert once
+                # it has been silent for several polls in a row.
+                stats.gaps += 1
+                dec = decide_gap(
+                    ev.consecutive_failures,
+                    ev.error,
+                    seconds_since_last_reading=ev.seconds_since_last_reading,
+                    what="contract",
+                )
+                stats.last_decision = dec
+                if audit is not None:
+                    audit.write("gap", {
+                        "after_tick": stats.ticks,
+                        "consecutive_failures": ev.consecutive_failures,
+                        "seconds_since_last_reading": ev.seconds_since_last_reading,
+                        "error": ev.error,
+                        "decision": {"action": dec.action, "reason": dec.reason},
+                    })
+                alerted = dec.action == ACTION_ALERT
+                episode.failed_poll(ev.consecutive_failures, ev.seconds_since_last_reading, alerted)
+                if alerted:
+                    # Only the alert is shown to the gate; the first two failed polls
+                    # of a run are on the way to it, not an absence of it.
+                    if print_each_tick:
+                        print(f"      \033[1;33m[ALERT]\033[0m {dec.reason}")
+                    last = _ce_to_le(stats.last_event) if stats.last_event is not None else _NO_READING
+                    await _send(dec, last, ev.ts)
+                if max_ticks is not None and stats.ticks + stats.gaps >= max_ticks:
+                    break
+                continue
+
             stats.ticks += 1
             stats.last_event = ev
             state.add(ev)
+            resumed = episode.reading()
+            if resumed is not None:
+                # The "no reading" alert is over. The gate forgets it, so that if the
+                # exchange goes silent again the alert is new and is sent at once.
+                sender.gate.forget(ACTION_ALERT, KIND_SOURCE_GAP)
+                if print_each_tick:
+                    print(f"      \033[1;32m[OK]\033[0m {resumed.reason}")
+                await sender.notice(resumed, _ce_to_le(ev), stats.ticks)
             dec = _decide_cex(state, side=side)
             stats.last_decision = dec
 
@@ -246,7 +322,7 @@ async def run_cex_monitor(
                         "funding_per_8h_pct": ev.funding_per_8h_pct,
                         "basis_pct": ev.basis_pct,
                         "vol_24h_usd": ev.vol_24h_usd,
-                        "open_interest_usd": ev.open_interest_usd,
+                        "open_interest_usd": held(ev.open_interest_usd),
                     },
                     "decision": {
                         "action": dec.action,
@@ -258,28 +334,18 @@ async def run_cex_monitor(
             if print_each_tick:
                 _print_cex_tick(stats.ticks, ev, dec)
 
-            if dec.action in (ACTION_ALERT, ACTION_EXECUTE) and alerts is not None:
-                results: list[DispatchResult] = await alerts.dispatch(
-                    dec, _ce_to_le(ev), header
-                )
-                if dec.action == ACTION_ALERT:
-                    stats.alerts_fired += 1
-                else:
-                    stats.executes_fired += 1
-                if audit is not None:
-                    audit.write("dispatch", {
-                        "tick": stats.ticks,
-                        "action": dec.action,
-                        "results": [
-                            {"channel": r.channel, "ok": r.ok, "detail": r.detail}
-                            for r in results
-                        ],
-                    })
+            # A funding or basis alert stays true for hours. It is sent when it
+            # appears or changes, then again every `alert_repeat_seconds`. The gate
+            # is shown every decision, the quiet ones too: that is how it knows an
+            # alert went away.
+            await _send(dec, _ce_to_le(ev), ev.ts)
 
-            if max_ticks is not None and stats.ticks >= max_ticks:
+            if max_ticks is not None and stats.ticks + stats.gaps >= max_ticks:
                 break
     except asyncio.CancelledError:
         pass
+    finally:
+        await sender.finish()
     return stats
 
 
@@ -294,6 +360,7 @@ def run_cex_watch_cli(
     max_ticks: Optional[int],
     audit_enabled: bool = True,
     audit_dir: Optional[Path] = None,
+    alert_repeat_seconds: float = 300.0,
 ) -> int:
     try:
         source = CexPerpPollSource(
@@ -301,7 +368,7 @@ def run_cex_watch_cli(
             interval_seconds=interval,
             on_error=lambda msg: print(f"  ! {msg}", file=sys.stderr),
         )
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
         print(f"cex-watch: {e}", file=sys.stderr)
         return 3
 
@@ -343,6 +410,7 @@ def run_cex_watch_cli(
                 audit=audit,
                 header=f"{source.symbol} perp",
                 max_ticks=max_ticks,
+                alert_repeat_seconds=alert_repeat_seconds,
             )
         )
         stop_task = asyncio.create_task(stop_event.wait())
@@ -358,17 +426,25 @@ def run_cex_watch_cli(
                 pass
         return monitor_task.result() if monitor_task.done() and not monitor_task.cancelled() else CexRunStats()
 
+    stats = CexRunStats()
     try:
         stats = asyncio.run(_main())
     except KeyboardInterrupt:
         print("\nstopped.", file=sys.stderr)
     finally:
         if audit.enabled:
-            audit.write("stop", {})
+            audit.write("stop", {
+                "ticks": stats.ticks, "gaps": stats.gaps, "messages_sent": stats.messages_sent,
+                "retries": stats.retries,
+            })
             audit.close()
     print(
-        f"\nstopped after {stats.ticks} tick(s), "
-        f"{stats.alerts_fired} alert(s), {stats.executes_fired} execute(s).",
+        f"\nstopped after {stats.ticks} tick(s) and {stats.gaps} failed poll(s): "
+        f"{stats.alerts_fired} alert tick(s), {stats.executes_fired} execute tick(s), "
+        f"{stats.messages_sent} message(s) sent"
+        + (f", {stats.retries} further tr{'ies' if stats.retries != 1 else 'y'} on a channel that had failed"
+           if stats.retries else "")
+        + ".",
         file=sys.stderr,
     )
     return 0

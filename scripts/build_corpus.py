@@ -3,15 +3,16 @@
     python scripts/build_corpus.py --chain solana --max-events 30 --output corpus/
 
 The script scans new pools on the chosen chain, pulls OHLCV history,
-applies the collapse detector, and writes per-event tapes + an
-aggregated tape for one-shot sweep.
+applies the collapse detector, and writes one folder per event
+(tape.csv + labels.csv).
 
-Then run:
+Then replay every event on its own tape:
 
-    memecheck backtest corpus/aggregated.csv \\
-        --labels corpus/aggregated.labels.csv
+    memecheck backtest --corpus corpus/
 
-    memecheck sweep corpus/aggregated.csv corpus/aggregated.labels.csv
+What that replay can and cannot tell you is written at the top of
+memecheck/common/corpus.py: hourly bars and a dollar-volume proxy do not
+test the monitor's thresholds.
 """
 
 from __future__ import annotations
@@ -23,7 +24,6 @@ from pathlib import Path
 from memecheck.common.corpus import (
     find_rug_candidates,
     scan_pool_for_rug,
-    write_aggregated,
     write_tape,
 )
 
@@ -75,14 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         ev_dir = out_dir / cand.pool_address[:12]
         write_tape(cand, ev_dir)
 
-    print(f"Writing aggregated tape for one-shot sweep…")
-    tape_path, labels_path = write_aggregated(cands, out_dir)
-    print(f"  → {tape_path}")
-    print(f"  → {labels_path}")
-
-    print("\nNext steps:")
-    print(f"  memecheck backtest {tape_path} --labels {labels_path}")
-    print(f"  memecheck sweep    {tape_path} {labels_path}")
+    print("\nNext step (each event replayed on its own tape):")
+    print(f"  memecheck backtest --corpus {out_dir}")
     return 0
 
 

@@ -1,7 +1,7 @@
 """Deprecated — see `memecheck.common.threshold_sweep`.
 
-This module name was claimed during Batch F v0.7 work before the existing
-`threshold_sweep` module was discovered. Kept as a stub to redirect.
+A second name for the same module, kept so that imports written against it
+keep working.
 
 To run a sweep:
 

@@ -173,11 +173,19 @@ def test_poll_source_swallows_bad_polls(monkeypatch) -> None:
         on_error=lambda msg: errors.append(msg),
     )
 
-    async def drain_one() -> LiquidityEvent:
+    async def drain_two() -> list:
+        got = []
         async for ev in src.stream():
-            return ev
+            got.append(ev)
+            if len(got) == 2:
+                return got
         raise AssertionError("no events")
 
-    ev = asyncio.run(drain_one())
-    assert ev.liquidity_usd > 0
+    # The bad poll does not end the stream. Since 0.8.0 it is also reported in the
+    # stream, as a gap, instead of leaving no trace of itself.
+    gap, ev = asyncio.run(drain_two())
+    assert isinstance(gap, source_mod.SourceGap)
+    assert gap.consecutive_failures == 1 and "503" in gap.error
+    assert gap.seconds_since_last_reading is None and gap.pool_missing is False
+    assert isinstance(ev, LiquidityEvent) and ev.liquidity_usd > 0
     assert any("503" in e for e in errors)

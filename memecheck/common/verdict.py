@@ -27,19 +27,55 @@ EXIT_SLIPPAGE_FLAG_PCT: float = 5.0      # round-trip above this gets a flag
 EXIT_SLIPPAGE_SEVERE_PCT: float = 20.0   # above this is a severe flag
 
 
-def make_verdict(all_flags: list[str], honeypot_metrics: Optional[dict[str, Any]]) -> str:
+# Exit codes of `scan` (and of `prep`, which adds the plan's own level on top).
+EXIT_CLEAN: int = 0        # every check ran and none raised a flag
+EXIT_FLAGS: int = 1        # RISKY or HARD PASS
+EXIT_HONEYPOT: int = 2     # honeypot detected
+EXIT_INCOMPLETE: int = 3   # no flags, but checks did not run (or nothing was found at all)
+
+
+def make_verdict(
+    all_flags: list[str],
+    honeypot_metrics: Optional[dict[str, Any]],
+    not_checked: Optional[list[str]] = None,
+    market_data: bool = True,
+) -> str:
+    """The verdict line.
+
+    A clean verdict means every check ran and none raised a flag. When no flag was
+    raised but a source did not answer, or an answer lacked what a check needs, the
+    verdict says so instead: a check that did not run has cleared nothing.
+
+    `not_checked` lists the checks that did not run; `market_data` is False when no
+    pool was found for the address at all.
+    """
     if honeypot_metrics and honeypot_metrics.get("is_honeypot"):
         return "HONEYPOT — do not buy"
-    if not all_flags:
-        return "No automatic red flags — but 'no flags' != 'good bet'. Narrative/timing still decide it."
     if len(all_flags) >= HARD_PASS_FLAG_COUNT:
         return "HARD PASS"
-    return "RISKY — proceed only with money already written off"
+    if all_flags:
+        return "RISKY — proceed only with money already written off"
+    if not market_data:
+        return "NO DATA — no pool was found for this address, so nothing clears it. Not a clean result."
+    if not_checked:
+        n = len(not_checked)
+        return (
+            f"INCOMPLETE — no red flags in what could be checked, but {n} "
+            f"check{'s' if n != 1 else ''} did not run. Not a clean result."
+        )
+    return "No automatic red flags — but 'no flags' != 'good bet'. Narrative/timing still decide it."
+
+
+def is_incomplete(verdict: str) -> bool:
+    """True for the two verdicts that mean 'could not tell'."""
+    return verdict.startswith("NO DATA") or verdict.startswith("INCOMPLETE")
 
 
 def exit_code_for(verdict: str, all_flags: list[str]) -> int:
     if verdict.startswith("HONEYPOT"):
-        return 2
+        return EXIT_HONEYPOT
     if verdict.startswith("HARD PASS") or verdict.startswith("RISKY"):
-        return 1
-    return 0
+        return EXIT_FLAGS
+    if is_incomplete(verdict):
+        return EXIT_INCOMPLETE
+    return EXIT_CLEAN

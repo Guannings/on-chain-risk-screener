@@ -84,3 +84,12 @@ tmp/
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+
+# Local reference material
+references/
+
+# Run logs written by `watch` / `cex-watch`. Two early ones are kept in the
+# repository; tests/test_monitor_gaps.py reads its poll timings from one.
+audit/*
+!audit/base-0xed22ee-7b07-20260602T050222Z.jsonl
+!audit/cex-XRP-20260618T132058Z.jsonl

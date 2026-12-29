@@ -13,7 +13,6 @@ from memecheck.common.corpus import (
     PEAK_TO_TROUGH_CRASH_RATIO,
     RugCandidate,
     detect_rug,
-    write_aggregated,
     write_tape,
 )
 
@@ -112,27 +111,3 @@ def test_write_tape_round_trips(tmp_path: Path) -> None:
     assert len(tape) == len(rows)
     assert len(labels) == 1
     assert labels[0][1] == "rug"
-
-
-def test_write_aggregated_offsets_events(tmp_path: Path) -> None:
-    """Aggregated tape must give each event a non-overlapping window so the
-    sweep treats them as distinct timelines."""
-    cands = []
-    for i in range(3):
-        rows = _flat_then_crash()
-        out = detect_rug(rows)
-        assert out is not None
-        peak_ts, peak_close, rug_ts, rug_close = out
-        cands.append(RugCandidate(
-            chain="solana", pool_address=f"POOL_{i}",
-            pool_name=f"TEST{i}/SOL", peak_ts=peak_ts, peak_close=peak_close,
-            rug_ts=rug_ts, rug_close=rug_close, ohlcv_rows=rows,
-        ))
-    tape_path, labels_path = write_aggregated(cands, tmp_path)
-    from memecheck.common.backtest import _load_labels, _load_tape
-    tape = _load_tape(tape_path)
-    labels = _load_labels(labels_path)
-    assert len(labels) == 3
-    # Labels should be 10-day-spaced.
-    ts_sorted = sorted(t for t, _ in labels)
-    assert ts_sorted[1] - ts_sorted[0] >= 10 * 86400 - 7200

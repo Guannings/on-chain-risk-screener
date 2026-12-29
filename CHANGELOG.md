@@ -4,6 +4,239 @@ All notable changes to memecheck. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.8.0 — not yet released
+
+A correction release. An audit of 0.7.2 found that the result this project
+led with came from four test tapes joined into one so that time ran
+backwards, that the scanner passed tokens it had not been able to look
+at, that the monitor was silent at the moment it exists for, and that the
+planner's margin table was not the exchange's. The README has the same
+list in prose under "Corrections".
+
+The correction was held to one rule: whatever 0.7.2 flagged, refused or
+alerted on is still flagged, refused or alerted on, and no later, for
+the same pools, tickers and readings. `scripts/compare_with_0_7_2.py`
+runs the code of the `v0.7.2` tag and this version on the same generated
+inputs. Of the 11,985 answers that 0.7.2 flagged among its default
+20,000, none has a lower verdict or fewer flags now, and on its 2,000
+tapes (288,980 ticks) the monitor's rules never say less on any tick
+than they did. The same script compares which pool is scanned (20,000
+lists of pools), the verdict `prep` reports (5,000 runs), whole runs of
+`scan` and `prep` with only the HTTP request replaced (6,000), when
+channels that were down get an alert (2,000 tapes), how `watch` reads a
+poll (4,000 sequences), what `cex-watch` says of odd tickers (15,000
+polls) and the verdict `cex-prep` reports (5,000 runs); in none of them
+does this version say less or say it later. Four things are outside the
+rule on purpose, and the README names them: the planner uses Kraken's
+own margin schedule also where it is lower than the old table; a plain
+`prep` plans a spot purchase, without the leveraged plan's warnings;
+`--chain` no longer falls back to the pools of other chains; and
+`watch` does not take a liquidity of infinity for a reading.
+
+### The "100% recall" claim is withdrawn
+
+- The four corpus tapes were joined into one file 10 days apart although
+  each runs 24 to 42 days. The joined tape (3,277 rows) went back in time
+  at its three joins, had 1,484 distinct timestamps, measured every pool
+  against the first pool's first hour (2,516 rows, 77%, under the floor)
+  and let a labelled moment be matched by another pool's rows.
+- Replayed one tape at a time, the labelled hour has an alarm in 1 of 4
+  events, at every critical floor from 0.3 to 0.7 (2, 3 and 4 of 4 if the
+  alarm may be one, two and eight hours away from it). On these tapes
+  nothing can be learned about the thresholds: the bars are hourly, there
+  are no pools that did not collapse, and the "liquidity" column is the
+  hour's dollar volume multiplied by its price (0.7.2 took GeckoTerminal's
+  volume, which is in dollars, for a token count).
+- `corpus/aggregated.csv`, its labels and `write_aggregated` are removed.
+  `backtest --corpus DIR` replays every event on its own tape. A tape
+  that goes back in time is refused, and so is a row whose figures are
+  not finite numbers. The four tapes are kept as written; the builder
+  now writes dollar volume into the column.
+- When every alarm misses the label, both precision and recall can be
+  zero. The `sweep` frontier now prints `F1=N/A` in that case instead
+  of crashing. The JSON result remains `null`.
+
+### scan: a check that did not run clears nothing
+- New verdicts `NO DATA` (no pool found for the address) and `INCOMPLETE`
+  (no flags, but one or more checks did not run), both exit code 3. Up to
+  0.7.2 both cases printed "No automatic red flags" with exit code 0, and
+  the documented exit code 3 could not be reached.
+- The output lists every check that did not run under `NOT CHECKED`; the
+  JSON carries `not_checked`, `complete` and `chain`.
+- RugCheck's summary answer (no authority fields) is no longer printed as
+  "Mint authority: revoked". Zero liquidity is thin liquidity, not
+  unknown; liquidity that no pool reports is listed as not checked.
+- A honeypot.is answer without an explicit verdict, or without a
+  simulation that explicitly succeeded, is no longer printed as "can
+  sell". Anything but a plain no in the verdict field is a honeypot, as
+  it was.
+- Sells with no buys at all raise the sell-pressure flag (a count of zero
+  buys used to switch the check off). A token RugCheck marks as rugged is
+  flagged. A RugCheck risk of a level the scan does not know is listed as
+  not checked.
+- Answers in unexpected shapes (text where a number belongs, a list where
+  an object does) are read as "not reported" and listed as not checked.
+  A figure too large to hold counts as huge and `true`/`false` as 1/0, as
+  they did. The latter is also listed as not checked. The pools are put
+  in order, their figures added and the sums compared on the figures as
+  they came, before any number is limited for display; so are the
+  liquidity ratios, and in `cex-check` and `cex-watch` the basis, the
+  spread, the funding and the open interest against its first reading.
+  Indeterminate liquidity
+  ratios and non-finite transaction counts are listed as not checked.
+  What an analyzer has found is kept when the rest of an answer cannot be
+  read. The scan no longer ends in a traceback, whose exit code 1 means
+  "red flags".
+- The pools' figures are added as 0.7.2 added them: whole numbers
+  exactly, however large, so two counts of plus and minus 10^400 cancel
+  and the real counts decide, and floats by Python's own `sum`. A zero
+  is the whole number 0 however a pool wrote it, and the two liquidity
+  ratios are divided on the sums as they came. A
+  liquidity, volume, market-cap or fully-diluted figure of 10^15 dollars
+  or more, above or below zero, still takes part in the comparisons, and
+  the check it belongs to is also listed as not checked, so a scan in
+  which a pool reports one does not come out clean.
+- Every `--json` output is JSON. A figure that is not a finite number
+  (a token symbol that was the number Infinity, copied as it came) is
+  written as `null`; 0.7.2 printed `NaN` and `Infinity`. A label nested
+  deeper than 64 levels is cut there.
+- Where DexScreener gives no liquidity figure (bonding-curve pools), a
+  Solana token's thin-liquidity check runs on RugCheck's figure.
+- `--buy-size`, `--max-slippage`, `--fee-bps`, `--liq` and `--lev` are
+  checked. A value that cannot be used does not stop the scan, which ran
+  whatever stood next to the address in 0.7.2: the token is scanned, a
+  line on stderr names the option left out, and the exit code is 3
+  unless the scan itself says 1 or 2.
+- A price impact too large for a float (a pool reporting a liquidity of
+  1e-310) is flagged, as it was; it is not a figure that "could not be
+  worked out".
+- GeckoTerminal fallback: a transaction count of `""` or `[]` is read as
+  no trades, as it was, and a pool with a count that is no count is kept
+  with that side unknown. Each side is read by itself.
+- `--chain` accepts short names (`eth`, `arb`, `matic`, `op`, `avax`,
+  `bnb`, `sol`). If the token has no pool on the requested chain, the
+  scan reports that and still shows any contract flags. Flags from
+  pools on other chains no longer contribute to the verdict.
+- honeypot.is answers for Ethereum, BSC and Base; on Arbitrum, Polygon,
+  Optimism and Avalanche the contract check is listed as not run. For a
+  chain the tool has no id for, and when no chain is known, it is asked
+  about Ethereum as before, and the output now says so: a flag there
+  counts, a pass there clears nothing. Up to 0.7.2 the pass was reported
+  as the token's own.
+- "LP locked" is the locked share of all pooled liquidity RugCheck lists
+  (its own summary figure), read next to the deepest pool's own share,
+  which used to be the only figure read. Either one under 50% raises the
+  flag.
+- `--check-deployer` is switched off and says so. It never ran in earlier
+  versions (it answered "token isn't on Solana" for every token), and as
+  written it could name the wrong wallet.
+
+### watch / cex-watch
+- A poll that gives no reading is written to the audit log, and three in
+  a row raise an alert; so does a source that stops listing the pool. The
+  all-clear is sent once three readings have arrived in a row. A pool
+  drained to zero is a reading
+  of zero and trips the critical floor, and is not switched away from.
+  Up to 0.7.2 each of the three produced a line on stderr and nothing
+  else: no tick, no alert, no audit record.
+- No answer, however oddly shaped, ends the stream. In `watch` the
+  liquidity of a poll is the figure 0.7.2 worked out whenever that is a
+  finite number: zero or below is a reading of zero (the critical
+  floor), as it fired then. A liquidity that comes out infinite or as no
+  number is not a reading; if the poll holds nothing else to read, it is
+  logged as failed, and three in a row raise an alert. This is a
+  difference from 0.7.2 on purpose: it took an infinite figure for a
+  reading, also for its baseline, and then fired on every later reading.
+- Each windowed rule counts consecutive ticks separately for each reference
+  and fires when either count reaches its threshold. The display shows the
+  lower of the two changes. The references are the most
+  recent reading at least that old (and at most twice that old), and
+  the oldest reading inside the window, which 0.7.2 used alone.
+  With real poll timing the old reference by itself made the 10-second
+  rule unable to fire on a drop that happens in one step.
+- An alert that stays true is sent again every 5 minutes instead of every
+  tick (`--alert-repeat`). New, more severe and different alerts are sent
+  at once, and so is one that had been gone for three polls. Outage
+  alerts stay open until three consecutive readings confirm recovery.
+  A channel that failed to deliver is tried again on every poll on which
+  the alert still holds, as it was in 0.7.2, in the background and one
+  try per alert at a time; the channels that have the alert are left
+  alone until the regular repeat.
+- `cex-watch` reads a ticker's figures as `cex-check` does (`true` is 1,
+  `1e999` is a huge figure), so a figure that is not what it should be
+  raises the alert it raised in 0.7.2. A poll whose mark price is
+  missing, zero, below zero or not a number gave no reading.
+- `--max-ticks` counts polls, failed ones included, so a limited run
+  always ends. A watch started on an empty pool says so, and takes its
+  baseline from the first reading with liquidity in it.
+- Alerts carry the pool invariant and the price since the start, which
+  tell a liquidity withdrawal from a sell-off.
+
+### plan / prep / cex-prep
+- For larger positions Kraken's default can be lower than the old table.
+  This can affect BTC, ETH and SOL above $50,000 and 14 other contracts above
+  $500,000. For example, a $100,000 BTC position at 50× with a 1% stop
+  triggered DANGER in 0.7.2. Its 1% maintenance margin put liquidation
+  at the stop. With Kraken's default schedule copied on 2026-12-28, the
+  margin is 0.5% and the estimated liquidation distance is 1.5%, so the
+  warning disappears. The planner uses Kraken's figure even when lower.
+- Kraken's default margin levels are read from Kraken (live when a symbol
+  is given, otherwise a dated copy; a strict list for a symbol that is not
+  in the copy). The old table started at 0.4% for every contract; Kraken's
+  lowest is 0.5% and most contracts start at 2.5% or 5%, so for positions
+  up to $50,000 liquidation was shown too far from the entry. Kraken also
+  publishes named schedules, none laxer than the default and most
+  stricter, which are not read; the README says so. The strict list is
+  named as a stand-in in the plan. The Bybit and Deribit tables are
+  labelled as placeholders.
+- Leverage the venue does not offer at that size, margin the account does
+  not hold, and a margin posted at or under the maintenance margin are
+  reported as `DANGER`. The last one used to print "stop is comfortably
+  inside liquidation distance".
+- `nan`, `inf`, a leverage of zero and take-profit multiples of zero or
+  less are refused.
+- `calc` no longer prints a liquidation price on the far side of the
+  entry: from 200x at its 0.5% margin it says the position cannot be
+  held.
+- `cex-check` and `cex-prep` list the figures a ticker lacks and end
+  `INCOMPLETE` (exit 3) instead of clean; `cex-prep` says when the funding
+  rate it uses is the default and not a fetched one.
+- `prep` without `--leverage`, `--symbol` or `--funding` plans a spot
+  purchase: swap fees, no funding, no liquidation, never larger than the
+  account. It refuses whenever no pool was found, whatever the verdict,
+  and warns on `INCOMPLETE`.
+- When no plan can be made of the numbers (a spot purchase larger than
+  the account or with its stop above the entry, a number that cannot be
+  used), `prep` still scans the token, at the purchase size the risk and
+  the stop ask for, and `cex-prep` still prints its screen. A `HONEYPOT`
+  or `HARD PASS` is exit code 2 then too. 0.7.2 planned with a stop on
+  either side of the entry, a negative leverage and `nan`, and reached
+  the verdict with each.
+- A short's target at or below a price of zero is shown as not reachable.
+- Numbers `plan` cannot use end in one line and exit code 3, and so do
+  numbers whose plan does not come out in finite figures.
+- Every `prep` / `cex-prep` run that reaches a verdict is journalled,
+  refused and `--json` runs included.
+
+### Documentation
+- README: the scan, JSON and exit-simulator samples are rebuilt by a test
+  from recorded answers; the `watch` sample is a real run (the old one
+  showed an alert the rules cannot produce); "Measured performance"
+  rewritten; corrections listed. What the page says about other
+  services (Kraken, Bybit, Deribit, RugCheck, pump.fun pools) is checked
+  against answers recorded in `tests/fixtures/`.
+- Blog post corrected and marked as corrected.
+
+### Tests and CI
+- 269 → 935 tests. No test can reach the network (a connection attempt
+  fails the test) or write to the home folder (the prep tests used to
+  write to the real `~/.memecheck/journal.sqlite`).
+- CI also runs on Python 3.13 and 3.14. One new job builds the wheel,
+  installs it into a clean environment and runs it; another runs
+  `scripts/compare_with_0_7_2.py` against the `v0.7.2` tag.
+
+---
+
 ## v0.7.2 — 2026-06-20
 
 Documentation + portfolio pass. Adds `blog/memecheck.md` — a 1521-word
@@ -57,6 +290,9 @@ numbers from a live corpus.
   within the 60-second tolerance window. Tick-level precision is
   ~0.2% due to repeated-firing artifact (the rules keep firing once
   threshold crossed), not real false positives.
+  > **Withdrawn in v0.8.0.** This figure was produced by the joined
+  > tape, not by the rules. Replayed one tape at a time the count is 1
+  > of 4. See the v0.8.0 entry.
 - Documented in README under new **Measured performance** section
   with honest caveats: N=4 is starting point not final claim;
   liquidity proxy is volume×close not reserve_in_usd; pattern

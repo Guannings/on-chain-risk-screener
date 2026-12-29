@@ -20,21 +20,41 @@ Workflow
    and never recovered above 20% of peak afterwards.
 4. For each detected rug, build a tape (timestamp, liquidity_usd_proxy,
    price_usd) and a labels file marking the rug hour.
-5. Save to disk in the format `memecheck backtest` already consumes.
+5. Save to disk in the format `memecheck backtest` already consumes: one
+   folder per event, replayed one at a time with
+   `memecheck backtest --corpus <dir>`.
+
+What these tapes can measure
+----------------------------
+Not the monitor's thresholds. The bars are hourly, so the 10 s / 60 s / 300 s
+rules never evaluate on them; the "liquidity" column is the stand-in described
+below, which at a labelled crash hour is as likely to be above the tape's
+first row as below it; and the labels are price collapses found by shape, with
+no pools that did not collapse to compare against. They are kept as real
+price paths to exercise the replay code on. Up to 0.7.2 this module also wrote
+one "aggregated" tape of all events, and replaying that file produced a recall
+figure that was an artefact of the join (see `memecheck.common.backtest`).
 
 About the liquidity proxy
 -------------------------
-GT's free OHLCV doesn't include `reserve_in_usd` per row, only on the
-current snapshot. We use `volume * close_price` as a TVL-like proxy:
-when volume goes to zero AND price stays low, it crashes — which is the
-signal the rules care about (ratios, not absolute values). Document
-this honestly in the README.
+GT's free OHLCV has no reserves per bar, only on the current snapshot, so
+the tape's `liquidity_usd` column cannot hold liquidity. It holds the bar's
+trading volume in dollars, which is what GT's `volume` field is (the sum of
+the last 24 hourly bars matches the pool's own 24-hour dollar volume).
+Volume is not a reserve: a crash on heavy trading raises it.
 
-For higher-fidelity reserveUSD-per-hour tapes, you'd need either:
-  - A paid Bitquery / Birdeye plan (~$15/mo)
+The four tapes in `corpus/` were written by 0.7.2, which took `volume` for a
+token count and multiplied it by the close. Their column is therefore dollar
+volume TIMES PRICE, a product that is not a quantity of anything, floored at
+0.01 (213 rows of one tape and 10 of another sit on that floor, so the volume
+cannot be recovered from them). They are left exactly as written, because they are what
+the withdrawn result was computed on. `write_tape` now writes dollar volume,
+so a tape built today does not mean the same as those four.
+
+For reserves per bar you'd need either:
+  - A paid Bitquery / Birdeye plan
   - The Graph with an API key (free tier, EVM only)
-This module sticks to the zero-cost path. Real on-chain reserveUSD
-swaps in cleanly later if needed — the corpus format doesn't change.
+This module sticks to the zero-cost path.
 """
 
 from __future__ import annotations
@@ -249,8 +269,9 @@ def write_tape(candidate: RugCandidate, out_dir: Path) -> tuple[Path, Path]:
     Tape format matches `memecheck.common.backtest._load_tape` exactly:
         timestamp,liquidity_usd,price_usd
 
-    Liquidity proxy = volume * close (per-hour). Crashes when volume
-    vanishes, which is what the rules need.
+    The `liquidity_usd` column holds the bar's dollar volume (GT's `volume`
+    is already in dollars), floored at one cent. It is a stand-in, not
+    liquidity; see the module docstring.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     tape_path = out_dir / "tape.csv"
@@ -262,46 +283,12 @@ def write_tape(candidate: RugCandidate, out_dir: Path) -> tuple[Path, Path]:
         w.writerow(["timestamp", "liquidity_usd", "price_usd"])
         for row in rows:
             ts, _o, _h, _l, close, vol = row
-            liq_proxy = max(0.01, float(vol) * float(close))
+            liq_proxy = max(0.01, float(vol))
             w.writerow([int(ts), f"{liq_proxy:.4f}", f"{float(close):.10f}"])
 
     with labels_path.open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["timestamp", "event"])
         w.writerow([candidate.rug_ts, "rug"])
-
-    return tape_path, labels_path
-
-
-def write_aggregated(
-    candidates: list[RugCandidate], out_dir: Path
-) -> tuple[Path, Path]:
-    """Concatenate every candidate's tape into one mega-tape + labels.
-
-    Useful for running a single sweep across the whole corpus instead
-    of one per event. Timestamps are offset so each event lives in its
-    own non-overlapping window (10-day spacing).
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tape_path = out_dir / "aggregated.csv"
-    labels_path = out_dir / "aggregated.labels.csv"
-
-    WINDOW_SECONDS = 10 * 86400
-    with tape_path.open("w", newline="") as tape_f, \
-         labels_path.open("w", newline="") as lab_f:
-        tw = csv.writer(tape_f)
-        lw = csv.writer(lab_f)
-        tw.writerow(["timestamp", "liquidity_usd", "price_usd"])
-        lw.writerow(["timestamp", "event"])
-        for i, cand in enumerate(candidates):
-            base = i * WINDOW_SECONDS
-            rows = sorted(cand.ohlcv_rows, key=lambda r: r[0])
-            t0 = int(rows[0][0])
-            for row in rows:
-                ts, _o, _h, _l, close, vol = row
-                shifted = base + (int(ts) - t0)
-                liq_proxy = max(0.01, float(vol) * float(close))
-                tw.writerow([shifted, f"{liq_proxy:.4f}", f"{float(close):.10f}"])
-            lw.writerow([base + (cand.rug_ts - t0), "rug"])
 
     return tape_path, labels_path

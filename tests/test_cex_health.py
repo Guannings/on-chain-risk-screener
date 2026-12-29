@@ -199,3 +199,15 @@ def test_metrics_keys_are_stable() -> None:
         "funding_apy_pct", "basis_pct",
     ):
         assert k in m, f"missing metric key: {k}"
+
+
+@pytest.mark.parametrize("mark", [1e16, 1e305])
+def test_large_prices_keep_basis_and_spread(mark) -> None:
+    import json
+
+    ticker = dict(_healthy_ticker(), markPrice=mark, indexPrice=mark / 2, bid=mark, ask=mark * 3)
+    flags, notes, metrics = analyze_cex_perp(ticker)
+    assert metrics["basis_pct"] == 100 and metrics["spread_bps"] == pytest.approx(20000)
+    assert len(flags) == 2 and "premium" in flags[0] and "Spread" in flags[1]
+    assert all(len(line) < 200 for line in notes + flags)
+    json.dumps(metrics, allow_nan=False)

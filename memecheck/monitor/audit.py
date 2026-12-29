@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, TextIO
 
+from memecheck.common.format import json_safe
+
 
 def _fingerprint(addr: str) -> str:
     if len(addr) <= 12:
@@ -83,7 +85,7 @@ class AuditLogger:
             "kind": kind,
             **payload,
         }
-        self._fh.write(json.dumps(entry, default=str) + "\n")
+        self._fh.write(json.dumps(json_safe(entry), default=str, allow_nan=False) + "\n")
 
     def close(self) -> None:
         if self._fh is not None:

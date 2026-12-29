@@ -1,10 +1,15 @@
 """Grid-search over Decider thresholds to find a Pareto-optimal operating point.
 
-Self-review item #1: the rule thresholds (`critical_liq_ratio`,
-`large_event_pct`, `slow_bleed_60s_pct`) are hand-tuned and have no
-data behind them. This module sweeps a grid of values, replays the same
-tape against each, and reports the precision-vs-recall frontier so the
-user can pick a defensible operating point.
+The rule thresholds (`critical_liq_ratio`, `large_event_pct`,
+`slow_bleed_60s_pct`) are hand-set and have no data behind them. This
+module sweeps a grid of values, replays the same tape against each, and
+reports the precision-vs-recall frontier.
+
+It is a tool, not a result. A sweep says something about the thresholds
+only on tapes of real pool reserves, sampled about as often as the live
+monitor polls, for pools that were pulled and pools that were not. The
+tapes in `samples/` are made up and the ones in `corpus/` are hourly price
+bars; neither is that. One tape is one pool: its baseline is its first row.
 
 Workflow
 --------
@@ -18,9 +23,8 @@ Workflow
 5. Print a small table; the JSON output carries the full grid for
    downstream plotting.
 
-This is the gateway to actually saying "memecheck achieves X% recall
-at Y% FPR on dataset Z" — a concrete claim that today's hand-tuned
-thresholds cannot honestly back.
+Read recall next to the false-positive rate: an alarm that is always on
+has 100% recall.
 """
 
 from __future__ import annotations
@@ -154,9 +158,10 @@ def format_sweep_table(points: list[SweepPoint], frontier: list[SweepPoint]) -> 
             key=lambda x: (x.recall if x.recall is not None else 0),
             reverse=True,
         ):
+            f1 = f"{p.f1:.2%}" if p.f1 is not None else "N/A"
             lines.append(
                 f"  crit={p.critical_ratio:.2f}  large={p.large_event_pct:+.1f}%  "
                 f"bleed60={p.slow_bleed_60s_pct:+.1f}%  →  "
-                f"P={p.precision:.2%}  R={p.recall:.2%}  F1={p.f1:.2%}"
+                f"P={p.precision:.2%}  R={p.recall:.2%}  F1={f1}"
             )
     return "\n".join(lines)
