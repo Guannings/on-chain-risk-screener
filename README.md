@@ -181,6 +181,12 @@ deepest pool is used. Naming a chain the token has no pool on is an
 error that lists the chains it is on; the scan never falls back to
 adding up pools from other chains.
 
+An option value the scan cannot use (a `--buy-size` of zero, `--liq`
+without `--lev`, a `--fee-bps` of 10000) does not stop it. The token is
+scanned, one line on stderr says which option was left out, the JSON
+carries it as `options_not_used`, and the exit code is 3 unless the
+scan itself says 1 or 2.
+
 ### `watch` — real-time monitor
 
 ```bash
@@ -228,7 +234,8 @@ than the account, the stop is above the entry of a spot purchase, a
 number cannot be used), `prep` still scans the token, simulates the
 purchase at the size the risk and the stop ask for, and prints the
 verdict without a plan. A `HONEYPOT` or `HARD PASS` is exit code 2 then
-too.
+too. Where the numbers give no size at all (an entry equal to the stop),
+the price impact is listed under `NOT CHECKED`.
 
 ## What `scan` checks
 
@@ -588,15 +595,17 @@ How to read them:
   cannot see the pool must say so. The all-clear goes out once three
   readings have arrived in a row. One or two readings between failures
   leave the same outage open, even over several cycles.
-- **A poll is a reading only if its figures can be a pool's.** The two
-  prices have to be finite and not zero, and the price of the quote token
-  they give above zero. A reserve that is not a positive, finite number
-  is passed over for the pool's dollar liquidity. If that leaves nothing
-  to read, the poll is one without a reading: it is logged, and three in
-  a row raise the alert above. 0.7.2 computed with whatever it was
-  given. It could fire on the result (a negative price read as a pool
-  under its floor), and it could take it for the baseline every later
-  reading is measured against.
+- **A poll's liquidity is the figure 0.7.2 worked out, whenever that is
+  a finite number.** Figures that put it at zero or below (a reserve of
+  `"0"` next to a healthy dollar figure, a negative price) are a reading
+  of zero, which is the critical floor: 0.7.2 fired on these at once,
+  and so does this version. A figure above zero is taken as it is. A
+  liquidity that comes out infinite, or as no number at all, is not a
+  reading. The poll is then read from whatever else it holds, and if
+  that is nothing it is a poll without a reading: it is logged, and
+  three in a row raise the alert above. 0.7.2 took an infinite figure
+  for a reading, also for its baseline, after which every later reading
+  was under the floor.
 - **A watch started on an empty pool** says so, and takes its baseline
   `L_0` from the first reading that has liquidity in it. One more
   message says when that happens.
@@ -840,7 +849,7 @@ posted at that leverage is not above the maintenance margin (the
 position would be liquidated the moment it opened). Numbers it cannot
 use (entry equal to stop, a risk above 100%, `nan`, a leverage of zero)
 end in one line and exit 3, and so do numbers whose plan does not come
-out in finite figures (an account of 1e308). Every `--json` output is
+out in finite figures (an account of 1e308 with all of it at risk). Every `--json` output is
 JSON: a figure that is not a finite number is written as `null`.
 
 **Where the maintenance margin comes from.** The distance to liquidation
@@ -1729,22 +1738,30 @@ rules as if nothing had happened; it is refused.
 
 **What the correction was held to.** Whatever 0.7.2 flagged, refused
 or alerted on is still flagged, refused or alerted on, and no later,
-for the same pools, tickers and readings. Two things are outside that
-rule, on purpose. The liquidation planner uses the exchange's default
-schedule for Kraken, as described above, also where that is lower than
-the old table. And `watch` takes a poll for a reading only if its
-figures can be a pool's: with a negative or an infinite price the poll
-is logged as failed, and three in a row raise an alert, where 0.7.2
-computed with the figure, could fire on the result, and could take it
-for its baseline.
+for the same pools, tickers and readings. Four things are outside that
+rule, on purpose:
+
+- The liquidation planner uses the exchange's default schedule for
+  Kraken, as described above, also where that is lower than the old
+  table.
+- A plain `prep` plans a spot purchase, which has no liquidation. The
+  `DANGER` or `WARNING` that 0.7.2's leveraged plan carried for the same
+  numbers, and the exit code 2 or 1 that came with it, are not there.
+- `--chain` naming a chain the token has no pool on gives `NO DATA` for
+  the market checks. 0.7.2 ran them on the pools of the other chains and
+  reported their flags as this chain's.
+- `watch` does not take a liquidity that comes out infinite for a
+  reading. 0.7.2 did, also for its baseline, and then fired on every
+  later reading.
 
 `scripts/compare_with_0_7_2.py` runs this version and the `v0.7.2` tag
 side by side on inputs generated from a fixed seed: answers from the
 three sources, three in four of them with one or more fields replaced
 by unexpected values; lists of pools on up to three chains; `prep` runs
-on those answers; liquidity tapes at real poll timing, with and without
-a push channel that is down for part of the run; sequences of exchange
-tickers; and `cex-prep` runs.
+on those answers; whole runs of the command line with only the HTTP
+request replaced; liquidity tapes at real poll timing, with and without
+channels that are down for parts of the run; sequences of pool polls
+and of exchange tickers with odd figures; and `cex-prep` runs.
 
 ```bash
 git archive v0.7.2 memecheck | tar -x -C /tmp/v072
@@ -1764,25 +1781,33 @@ several.
 Of 20,000 lists of pools, 0.7.2 chose a pool in 18,173 (the others ended
 in a traceback), and in all of them this version scans the same pool on
 the same chain, with the pools in the same order. Of 5,000 `prep` runs,
-0.7.2 reached a verdict in 2,692; in each of those the verdict now is
-the same or a stronger one, with no fewer flags, and a refusal is still
-exit code 2.
+in text and in JSON, 0.7.2 reached a verdict in 2,692; in each of those
+the verdict now is the same or a stronger one, with no fewer flags, no
+plan is printed where 0.7.2 printed none, and a refusal is still exit
+code 2. Of 6,000 runs of `scan` and `prep` end to end (figures at the
+edge of what a float holds, the GeckoTerminal fallback, pools on
+several chains, option values `scan` cannot use), 0.7.2 reached a
+verdict in 5,652, and each of those holds in the same way.
 
 On its default 2,000 tapes
 (288,980 ticks) the rules never say less on any tick than they did: an
 alert comes on the same tick in 940 tapes, earlier in 112, and in 86
-where 0.7.2 raised none. On the same 2,000 tapes with a push channel
-that is down for part of each, the channel gets its first alert on the
-same tick as under 0.7.2 in 903, earlier in 109, never later, and in 76
-where 0.7.2 sent none. Of 15,000 polls in 5,000 sequences of exchange
-tickers, 0.7.2 alerted on 2,965, and each of those is an alert now. Of
-5,000 `cex-prep` runs, 0.7.2 reached a verdict in 4,703; each of those
-has the same verdict or a stronger one now, with no fewer flags, and a
-`HARD PASS` is still exit code 2.
+where 0.7.2 raised none. On 2,000 tapes with two channels that are each
+down for parts of the run, 0.7.2 got 65,823 messages through; for every
+one of them this version had the same alert, or a stronger one, through
+to that channel by then. Of 4,000 sequences of pool polls with odd
+figures, 0.7.2 ended in a traceback in 714; in 48 of the others its
+alert came after it had taken a liquidity of infinity for a reading,
+which is the difference named above, and in none of the rest is this
+version's first alert later. Of the 4,374 times a rule fired in 0.7.2
+on 15,000 polls of exchange tickers, it fires on the same poll now each
+time. Of 5,000 `cex-prep` runs, 0.7.2 reached a verdict in 4,703; each
+of those has the same verdict or a stronger one now, with no fewer
+flags, and a `HARD PASS` is still exit code 2.
 
 The scans are made on a chain both versions can read. What happens on
 other chains and with `--chain` is covered by the tests, not by this
-comparison, and so is how `watch` reads a poll.
+comparison.
 
 ## Built with AI assistance
 

@@ -88,6 +88,22 @@ def _exit_liquidity(
     )
 
     sim = round_trip_slippage(buy_size_usd, base_r, quote_r, qp_usd, fee_bps)
+    if sim.get("price_impact_pct") == math.inf:
+        # A pool that reports next to nothing (a liquidity of 1e-310): the purchase
+        # is larger than the pool by more than a float can say. That is over every
+        # threshold, and 0.7.2 flagged it ("moves the price inf% above displayed").
+        metrics["supported"] = True
+        metrics["fee_bps"] = fee_bps
+        metrics["pool_quote_depth_usd"] = sim["pool_quote_depth_usd"]
+        notes.append(
+            f"Exit-liquidity simulator (buy size: {fmt_usd(buy_size_usd)}, fee {fee_bps} bps)"
+        )
+        notes.append("  The pool reports too little to buy from: the price impact has no upper limit.")
+        flags.append(
+            f"Buying {fmt_usd(buy_size_usd)} here moves the price beyond any figure above "
+            f"displayed — this pool is too thin for your intended size."
+        )
+        return
     if sim.get("price_impact_pct") is None or not math.isfinite(sim["price_impact_pct"]):
         # Reserves, price or fee that give no figure (a negative reserve, a fee of
         # 100% or more): the simulation did not run, and saying nothing would read

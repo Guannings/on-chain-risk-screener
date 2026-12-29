@@ -84,19 +84,22 @@ def raw_number(x: Any) -> Any:
 
 
 def total(values: Any) -> Any:
-    """The sum of `raw_number` values, as 0.7.2's `sum()` gave it.
+    """The sum of `raw_number` values, as 0.7.2's `sum(x or 0 ...)` gave it.
 
     Python's own `sum` is used, so whole numbers are added exactly and floats are
     added the way this Python adds them (with compensation from 3.12 on, which
     decides whether four pools of $20,000.00 in all come to 19999.999999999996).
-    The result is a whole number when every figure was one, otherwise a float;
-    it can be infinite, or not-a-number when infinities of both signs met.
+    A figure of zero counts as the whole number 0 whatever it was written as,
+    as it did in 0.7.2: one pool reporting `0.0` does not turn a sum of whole
+    numbers into a float. The result is a whole number when every other figure
+    was one, otherwise a float; it can be infinite, or not-a-number when
+    infinities of both signs met.
 
     Where a whole number too large for a float meets a float, `sum` raises and
     0.7.2 ended in a traceback. There the figures are added one at a time with
     that whole number as infinity.
     """
-    values = list(values)
+    values = [value or 0 for value in values]
     try:
         return sum(values)
     except OverflowError:
@@ -107,6 +110,25 @@ def total(values: Any) -> Any:
             except OverflowError:
                 running = as_float(running) + as_float(value)
         return running
+
+
+def ratio(a: Any, b: Any) -> Optional[float]:
+    """a / b on the figures as given, as 0.7.2 divided them. None when b is zero.
+
+    Whole numbers are divided exactly: 34587645138205406 / 1152921504606846977 is
+    just under 0.03, where the floats of the two divide to 0.03 itself. Where the
+    division cannot be done on the figures as given (a whole number too large for
+    a float, and 0.7.2 ended in a traceback), their floats are divided.
+    """
+    try:
+        return float(a / b)
+    except ZeroDivisionError:
+        return None
+    except OverflowError:
+        try:
+            return as_float(a) / as_float(b)
+        except ZeroDivisionError:
+            return None
 
 
 def exceeds(a: Any, b: Any, times: float = 1.0) -> bool:
@@ -159,20 +181,41 @@ def held(x: Any, limit: float = 1e15) -> Optional[float]:
     return None if value is None else max(-limit, min(limit, value))
 
 
+# A label nested deeper than this is not printed as it is. The scan's own result
+# is under ten levels deep, and `json.dumps` gives up somewhere before a thousand.
+_NESTED_TOO_DEEPLY = 64
+
+
 def json_safe(x: Any) -> Any:
     """x with every float that is not finite replaced by None.
 
     `json.dumps` writes NaN and Infinity, which are not JSON; a label copied from
     a source as it came (a token symbol that was the number infinity) put them
-    into `scan --json`.
+    into `scan --json`. Such a label can also be a list nested a thousand deep,
+    so the walk keeps its own stack and cannot run out of the interpreter's, and
+    what is nested deeper than anything real is replaced by a note saying so.
     """
-    if isinstance(x, float):
-        return x if math.isfinite(x) else None
-    if isinstance(x, dict):
-        return {key: json_safe(value) for key, value in x.items()}
-    if isinstance(x, (list, tuple)):
-        return [json_safe(value) for value in x]
-    return x
+    if not isinstance(x, (dict, list, tuple)):
+        return None if isinstance(x, float) and not math.isfinite(x) else x
+    root: Any = {} if isinstance(x, dict) else []
+    todo: list[tuple[Any, Any, int]] = [(x, root, 1)]
+    while todo:
+        source, target, depth = todo.pop()
+        for key, value in (source.items() if isinstance(source, dict) else enumerate(source)):
+            if isinstance(value, (dict, list, tuple)):
+                if depth >= _NESTED_TOO_DEEPLY:
+                    value = "(nested too deeply to show)"
+                else:
+                    inner: Any = {} if isinstance(value, dict) else []
+                    todo.append((value, inner, depth + 1))
+                    value = inner
+            elif isinstance(value, float) and not math.isfinite(value):
+                value = None
+            if isinstance(target, dict):
+                target[key] = value
+            else:
+                target.append(value)
+    return root
 
 
 def obj(x: Any) -> dict[str, Any]:

@@ -133,41 +133,105 @@ def _reports_empty_pool(pair: dict[str, Any]) -> bool:
     return liq.get("usd") is None and (_is_zero(liq.get("base")) or _is_zero(liq.get("quote")))
 
 
+def _liquidity_as_0_7_2_worked_it_out(pair: dict[str, Any]) -> Optional[float]:
+    """The dollar liquidity 0.7.2's arithmetic made of this answer. None where it made none.
+
+    0.7.2 took the two reserves as they came when both were there (text "0", a
+    negative number, `true`), multiplied by a quote-token price that could itself
+    be negative or zero, and measured the result against its floor. Only the sign
+    of this figure is used here: see `_event_from_pair`.
+    """
+    liq = pair.get("liquidity")
+    if not isinstance(liq, dict):
+        return None
+    try:
+        price_usd = float(pair["priceUsd"]) if pair.get("priceUsd") is not None else None
+        price_native = float(pair["priceNative"]) if pair.get("priceNative") is not None else None
+        if not price_usd or not price_native:
+            return None
+        quote_price = price_usd / price_native
+        base, quote = liq.get("base"), liq.get("quote")
+        if base and quote:
+            try:
+                float(base)
+                return 2 * float(quote) * quote_price
+            except (TypeError, ValueError):
+                pass
+        if liq.get("usd"):
+            return 2 * (float(liq["usd"]) / (2 * quote_price)) * quote_price
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+    return None
+
+
+def _empty_reading(pair: dict[str, Any], pool: _ResolvedPool, why: str) -> LiquidityEvent:
+    """A reading of zero liquidity, with the last price shown only when it is one."""
+    try:
+        last_price = float(pair.get("priceUsd") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        last_price = 0.0
+    if not (math.isfinite(last_price) and last_price >= 0):
+        last_price = 0.0
+    return LiquidityEvent(
+        ts=time.time(),
+        base_reserve=0.0,
+        quote_reserve=0.0,
+        quote_price_usd=0.0,
+        liquidity_usd=0.0,
+        price_usd=last_price,
+        source="dexscreener-poll",
+        chain=pool.chain,
+        pair_address=pool.pair_address,
+        raw={
+            "chain": pool.chain,
+            "pair_address": pool.pair_address,
+            "dex_id": pool.dex_id,
+            "empty_pool": True,
+            "why": why,
+        },
+    )
+
+
 def _event_from_pair(pair: dict[str, Any], pool: _ResolvedPool) -> Optional[LiquidityEvent]:
-    """Build a LiquidityEvent from a DexScreener pair JSON. None if unusable."""
+    """Build a LiquidityEvent from a DexScreener pair JSON. None if unusable.
+
+    The liquidity is the figure 0.7.2's arithmetic gave whenever that is a finite
+    number, so that the rules see the readings they saw:
+
+      * zero or below (a reserve of "0" or of -0.5 next to a healthy dollar figure,
+        a negative price, a quote token priced at nothing): a reading of zero.
+        0.7.2 was under its floor at once on these. A reading of zero is never
+        the baseline and never a reference for a later change, so it cannot blind
+        the rules afterwards the way 0.7.2's figure below zero could;
+      * above zero: that figure, also where the reserves next to it are not ones a
+        pool can have (0.7.2 measured the quote side alone);
+      * infinite or not a number: not taken. 0.7.2 took it, also for its baseline,
+        after which every reading was "under the floor". Here the poll is read
+        from whatever else it holds, and if that is nothing it is a failed poll.
+    """
+    as_before = _liquidity_as_0_7_2_worked_it_out(pair)
+    if as_before is not None and as_before <= 0:
+        return _empty_reading(pair, pool, "the figures put the liquidity at zero or below")
     try:
         derived = derive_reserves(pair)
     except (AttributeError, TypeError, ValueError):
         derived = None          # a liquidity block that is not an object, and the like
-    if derived is None:
-        if _reports_empty_pool(pair):
-            # A drained pool. Reserves cannot be derived from it, and it is the most
-            # important reading there is: liquidity zero.
-            try:
-                last_price = float(pair.get("priceUsd") or 0.0)
-            except (TypeError, ValueError, OverflowError):
-                last_price = 0.0
-            return LiquidityEvent(
-                ts=time.time(),
-                base_reserve=0.0,
-                quote_reserve=0.0,
-                quote_price_usd=0.0,
-                liquidity_usd=0.0,
-                price_usd=last_price,
-                source="dexscreener-poll",
-                chain=pool.chain,
-                pair_address=pool.pair_address,
-                raw={
-                    "chain": pool.chain,
-                    "pair_address": pool.pair_address,
-                    "dex_id": pool.dex_id,
-                    "empty_pool": True,
-                },
-            )
+    if derived is not None and not (
+        all(math.isfinite(v) and v >= 0 for v in derived) and math.isfinite(2 * derived[1] * derived[2])
+    ):
+        derived = None          # nan, inf, a negative reserve, or finite figures that multiply past a float
+    if as_before is not None and math.isfinite(as_before):
+        liquidity_usd = as_before
+        base_r, quote_r, qp_usd = derived if derived is not None else (0.0, 0.0, 0.0)   # reserves unknown
+    elif derived is not None:
+        base_r, quote_r, qp_usd = derived
+        liquidity_usd = 2 * quote_r * qp_usd
+    elif _reports_empty_pool(pair):
+        # A drained pool. Reserves cannot be derived from it, and it is the most
+        # important reading there is: liquidity zero.
+        return _empty_reading(pair, pool, "the pool reports no liquidity")
+    else:
         return None
-    base_r, quote_r, qp_usd = derived
-    if not all(math.isfinite(v) and v >= 0 for v in (base_r, quote_r, qp_usd)):
-        return None             # nan, inf or a negative reserve is not a reading
     price_usd_raw = pair.get("priceUsd")
     price_usd: Optional[float]
     try:
@@ -180,6 +244,8 @@ def _event_from_pair(pair: dict[str, Any], pool: _ResolvedPool) -> Optional[Liqu
         # Fall back to constant-product derived price.
         if base_r > 0:
             price_usd = (quote_r / base_r) * qp_usd
+        elif as_before is not None and math.isfinite(as_before):
+            price_usd = 0.0     # the liquidity is a reading; the price next to it is not one
         else:
             return None
     return LiquidityEvent(
@@ -187,7 +253,7 @@ def _event_from_pair(pair: dict[str, Any], pool: _ResolvedPool) -> Optional[Liqu
         base_reserve=base_r,
         quote_reserve=quote_r,
         quote_price_usd=qp_usd,
-        liquidity_usd=2 * quote_r * qp_usd,
+        liquidity_usd=liquidity_usd,
         price_usd=price_usd,
         source="dexscreener-poll",
         chain=pool.chain,

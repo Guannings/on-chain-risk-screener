@@ -128,13 +128,27 @@ def _convert_gt_pool(pool: dict[str, Any], gt_chain_slug: str) -> Optional[dict[
     h24_vol = _to_float(volume_block.get("h24"))
     h1_vol = _to_float(volume_block.get("h1"))
 
-    # Transaction counts only when GT states them: counts that are absent are
-    # unknown, and writing zeros would read as "no trades".
+    # Transaction counts only when GT states them: a count that is absent is
+    # unknown, and writing a zero would read as "no trades". Each side by itself:
+    # a pool that gives its sells and not its buys still adds to the sells (0.7.2
+    # read the missing side as 0 and raised the sell-pressure flag on such a pool).
     txns_block = attrs.get("transactions") or {}
     h24_tx = txns_block.get("h24") if isinstance(txns_block, dict) else None
     txns: dict[str, Any] = {}
-    if isinstance(h24_tx, dict) and h24_tx.get("buys") is not None and h24_tx.get("sells") is not None:
-        txns = {"h24": {"buys": int(h24_tx["buys"]), "sells": int(h24_tx["sells"])}}
+    if isinstance(h24_tx, dict):
+        counts: dict[str, int] = {}
+        for side in ("buys", "sells"):
+            if h24_tx.get(side) is None:
+                continue
+            # Read as 0.7.2 read it: "" and [] are no trades. A value that is no
+            # count at all leaves that side unknown; the pool is kept either way
+            # (dropping it lost every flag the pool raised).
+            try:
+                counts[side] = int(h24_tx[side] or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if counts:
+            txns = {"h24": counts}
 
     return {
         "_source": "geckoterminal",

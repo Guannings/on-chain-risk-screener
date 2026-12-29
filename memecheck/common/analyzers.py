@@ -39,6 +39,7 @@ from memecheck.common.format import (
     as_float, booleans_as_figures, exceeds, fmt_num, fmt_usd, measure, number, obj, pct, raw_measure,
     raw_number, total,
 )
+from memecheck.common.format import ratio as divided
 from memecheck.common.sources import _liq_of  # noqa: F401 — re-exported for older imports
 from memecheck.common.verdict import (
     DEAD_VOL_LIQ_RATIO,
@@ -142,10 +143,13 @@ def _market(
     # a drained pool has $0 of liquidity, which is the thinnest there is.
     liq_reported = _reported(pairs, "liquidity", "usd")
     vol_reported = _reported(pairs, "volume", "h24")
-    # The totals as 0.7.2's arithmetic gave them (see `total`); floats of them for
-    # the ratios and for showing.
-    raw_liq = as_float(total(liq_reported)) if liq_reported else None
-    raw_vol = as_float(total(vol_reported)) if vol_reported else None
+    # The totals as 0.7.2's arithmetic gave them (see `total`): whole numbers when
+    # every pool's figure was one. The ratios are worked out on these; the floats
+    # of them are for the comparisons with a threshold and for showing.
+    liq_sum = total(liq_reported) if liq_reported else None
+    vol_sum = total(vol_reported) if vol_reported else None
+    raw_liq = as_float(liq_sum) if liq_sum is not None else None
+    raw_vol = as_float(vol_sum) if vol_sum is not None else None
     # Each side is summed over every pool that gives it, as it always was. A pool
     # that gives its sells and no readable buys therefore adds to the sells only:
     # the count that cannot be read is not assumed to balance the one that can.
@@ -161,14 +165,16 @@ def _market(
         not_checked.append("buy/sell balance (non-finite transaction count)")
     # market cap is token-level: take it from the deepest pool that reports one
     caps_reported = [raw_measure(p.get(key)) for p in pairs for key in ("marketCap", "fdv")]
-    raw_cap = next(
-        (m for m in (raw_measure(p.get("marketCap")) or raw_measure(p.get("fdv")) for p in pairs) if m),
+    cap_given = next(
+        (m for m in (raw_number(p.get("marketCap")) or raw_number(p.get("fdv")) for p in pairs) if m),
         None,
     )
-    # Compute ratios before limiting individual figures for display and JSON.
+    raw_cap = as_float(cap_given) if cap_given is not None else None
+    # The ratios are worked out on the figures as given (whole numbers are divided
+    # exactly, as they were), before any figure is limited for display and JSON.
     liq, vol24, mcap = measure(raw_liq), measure(raw_vol), measure(raw_cap)
-    liq_mc = measure(raw_liq / raw_cap) if raw_liq and raw_cap and raw_cap > 0 else None
-    vol_liq = measure(raw_vol / raw_liq) if raw_liq and raw_vol is not None else None
+    liq_mc = measure(divided(liq_sum, cap_given)) if raw_liq and raw_cap and raw_cap > 0 else None
+    vol_liq = measure(divided(vol_sum, liq_sum)) if raw_liq and raw_vol is not None else None
     # A dollar figure beyond any market (10**400, 1e999) still takes part in the
     # comparisons above and below, as it did in 0.7.2, where it made a pool look
     # bottomless. It is not a figure a check can be said to have run on. Every

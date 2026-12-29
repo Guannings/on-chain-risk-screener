@@ -7,7 +7,9 @@ No test sleeps or touches the network: sources are scripted and timestamps are g
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import math
 import random
 from pathlib import Path
 from typing import Iterable, Optional
@@ -1614,24 +1616,111 @@ def test_a_tape_that_starts_empty_is_measured_from_its_first_funded_row() -> Non
 
 def test_a_figure_that_is_not_a_number_is_not_a_reading() -> None:
     nan, inf = float("nan"), float("inf")
-    # a price that is not a positive, finite number: no reading (a failed poll, which alerts at three)
+    # a price that is nothing, text, zero or not-a-number: no reading (a failed poll, which alerts at three)
     for name in ("priceUsd", "priceNative"):
-        for odd in (nan, inf, -1.0, "abc", 10 ** 400, 0, "1e999", None, [1]):
+        for odd in (nan, "abc", 10 ** 400, 0, None, [1]):
             assert _event_from_pair(ds_pair(**{name: odd}), POOL) is None, (name, odd)
-    # An infinite priceNative used to price the quote token at $0, and a full pool
-    # came through as a reading of zero: a false "drained" alarm.
-    assert _event_from_pair(ds_pair(priceNative=inf), POOL) is None
+    # a dollar price beyond any float gives a liquidity beyond any float: no reading either
+    for odd in (inf, "1e999"):
+        assert _event_from_pair(ds_pair(priceUsd=odd), POOL) is None, odd
     # reserves that are not numbers: the pool's dollar figure is used instead, as for a pool that gives none
-    for base, quote in ((2000.0, nan), (inf, 10.0), (2000.0, -10.0), (-2000.0, 10.0), (2000.0, 10 ** 400), ("x", 10.0)):
+    for base, quote in ((2000.0, nan), (inf, 10.0), (-2000.0, 10.0), (2000.0, 10 ** 400), ("x", 10.0)):
         ev = _event_from_pair(ds_pair(liquidity={"usd": 2000.0, "base": base, "quote": quote}), POOL)
         assert (ev.liquidity_usd, ev.base_reserve, ev.quote_reserve) == pytest.approx((2000.0, 2000.0, 10.0)), (base, quote)
     # a dollar figure that is not a number, and no reserves to fall back on: no reading
-    for usd in (nan, inf, -5, 10 ** 400, "1e999", "abc"):
+    for usd in (nan, inf, 10 ** 400, "1e999", "abc"):
         assert _event_from_pair(ds_pair(liquidity={"usd": usd}), POOL) is None, usd
     # ... but with good reserves the dollar figure is not needed
     for usd in (nan, inf, -5, None):
         ev = _event_from_pair(ds_pair(liquidity={"usd": usd, "base": 2000.0, "quote": 10.0}), POOL)
         assert ev.liquidity_usd == pytest.approx(2000.0) and "empty_pool" not in ev.raw, usd
+    # finite figures that multiply to more than a float holds: not a reading (it would be a baseline of infinity)
+    assert _event_from_pair(ds_pair(priceUsd="1e300", liquidity={"usd": 5.0, "base": 1.0, "quote": 1e300}), POOL) is None
+
+
+def as_0_7_2_read_the_pool(pair: dict) -> Optional[float]:
+    """The liquidity 0.7.2's `derive_reserves` and `_event_from_pair` made of a poll, their arithmetic copied."""
+    liq = pair.get("liquidity") or {}
+    try:
+        price_usd = float(pair["priceUsd"]) if pair.get("priceUsd") is not None else None
+        price_native = float(pair["priceNative"]) if pair.get("priceNative") is not None else None
+    except (TypeError, ValueError):
+        return None
+    if not price_usd or not price_native or price_native == 0:
+        return None
+    quote_price = price_usd / price_native
+    base, quote = liq.get("base"), liq.get("quote")
+    if base and quote:
+        try:
+            float(base)
+            return 2 * float(quote) * quote_price
+        except (TypeError, ValueError):
+            pass
+    if liq.get("usd"):
+        try:
+            return 2 * (float(liq["usd"]) / (2 * quote_price)) * quote_price
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+    return None
+
+
+def test_figures_that_put_the_liquidity_at_zero_or_below_are_a_drained_pool() -> None:
+    """The fifth review: a quote reserve of "0" or -0.5 next to a healthy dollar figure was
+    passed over and the dollar figure read, and a negative price made the poll a failed one.
+    0.7.2 computed with these, came out at zero or below, and was under its floor at once.
+    They are a reading of zero now: EXECUTE on that poll, as it was."""
+    inf = float("inf")
+    odd_polls = [ds_pair(liquidity={"usd": 2000.0, "base": 2000.0, "quote": quote})
+                 for quote in ("0", -0.5, -10.0, "-1e999", -inf, "-0.5")]
+    odd_polls += [ds_pair(priceUsd=-1.0), ds_pair(priceUsd="-0.5"), ds_pair(priceNative=-1.0),
+                  ds_pair(priceNative=inf), ds_pair(priceNative="1e999"), ds_pair(priceUsd="-1e999"),
+                  ds_pair(liquidity={"usd": -5}), ds_pair(liquidity={"usd": "-1e999"})]
+    for poll in odd_polls:
+        before = as_0_7_2_read_the_pool(poll)
+        assert before is not None and before <= 0, poll
+        ev = _event_from_pair(poll, POOL)
+        assert ev is not None and ev.liquidity_usd == 0.0 and ev.raw["empty_pool"] is True, poll
+        assert ev.raw["why"] == "the figures put the liquidity at zero or below"
+        assert math.isfinite(ev.price_usd) and ev.price_usd >= 0, poll           # never "$-inf" in the tick row
+        # on a watch that has its baseline, that poll is an EXECUTE at once
+        got = decisions(MonitorState(), [reading(0.0, 2000.0), reading(5.0, 2000.0), dataclasses.replace(ev, ts=10.0)])
+        assert (got[-1].action, got[-1].kind) == (ACTION_EXECUTE, KIND_CRITICAL_FLOOR), poll
+    # two negative prices give a quote token priced above zero: an ordinary reading, as it was
+    ordinary = _event_from_pair(ds_pair(priceUsd="-0.5", priceNative="-0.005"), POOL)
+    assert ordinary.liquidity_usd == pytest.approx(2000.0) and "empty_pool" not in ordinary.raw
+    # `true` for a reserve is 1, as it was: a reading, far under the floor
+    assert _event_from_pair(ds_pair(liquidity={"usd": 2000.0, "base": 2000.0, "quote": True}), POOL).liquidity_usd == 200.0
+    # a reading of zero is never the baseline, so it cannot blind the rules afterwards
+    first = dataclasses.replace(_event_from_pair(ds_pair(priceUsd=-1.0), POOL), ts=0.0)
+    later = decisions(MonitorState(), [first, reading(5.0, 2000.0), reading(10.0, 2000.0), reading(15.0, 900.0)])
+    assert [d.kind for d in later] == [KIND_EMPTY_BASELINE, None, None, KIND_CRITICAL_FLOOR]     # measured from 2000
+    assert later[-1].metrics["delta_vs_baseline_pct"] == pytest.approx(-55.0)
+
+
+def test_the_copy_of_0_7_2_s_arithmetic_in_the_source_is_the_copy_in_this_file() -> None:
+    """`_liquidity_as_0_7_2_worked_it_out` decides which polls are a drained pool. It is checked
+    here against the arithmetic copied from the tag, over every pairing of odd figures."""
+    from memecheck.monitor.source import _liquidity_as_0_7_2_worked_it_out as in_the_source
+
+    odd = [None, True, False, 0, 1, -1, 5.0, "x", "12.5", "", [], {}, float("nan"), float("inf"), float("-inf"),
+           1e30, -1e30, "1e999", "-1e999", "0", 0.0, -0.5, "-0.5", 1e-9, 1e308]
+    compared = 0
+    for field in ("priceUsd", "priceNative", "usd", "base", "quote"):
+        for first in odd:
+            for second in (odd if field in ("base", "quote") else [None]):
+                poll = ds_pair()
+                if field in ("priceUsd", "priceNative"):
+                    poll[field] = first
+                else:
+                    poll["liquidity"][field] = first
+                    if second is not None:
+                        poll["liquidity"]["quote" if field == "base" else "usd"] = second
+                want, got = as_0_7_2_read_the_pool(poll), in_the_source(poll)
+                compared += 1
+                assert (want is None) == (got is None), (field, first, second)
+                if want is not None:
+                    assert got == want or (got != got and want != want), (field, first, second)
+    assert compared > 1000
 
 
 def test_both_shapes_of_the_pair_answer_are_read(monkeypatch) -> None:
@@ -1946,13 +2035,18 @@ def test_an_all_clear_that_a_channel_fails_to_deliver_is_not_sent_again() -> Non
 
 
 def test_the_poller_does_not_take_reserves_it_is_handed_on_trust(monkeypatch) -> None:
-    """Whatever derives the reserves, a reading is made only of finite figures that are not negative."""
+    """Whatever derives the reserves, the reserves of a reading are finite figures that are not
+    negative. Where they are not, the reading has no reserves (and so no invariant), and its
+    liquidity is the figure worked out as 0.7.2 worked it out; without one it is no reading."""
     for junk in ((float("nan"), 10.0, 100.0), (2000.0, float("inf"), 100.0), (2000.0, 10.0, float("nan")),
-                 (-2000.0, 10.0, 100.0), (2000.0, -10.0, 100.0), (2000.0, 10.0, -100.0)):
+                 (-2000.0, 10.0, 100.0), (2000.0, -10.0, 100.0), (2000.0, 10.0, -100.0), (2000.0, 1e200, 1e200)):
         monkeypatch.setattr(source_mod, "derive_reserves", lambda pair, junk=junk: junk)
-        assert _event_from_pair(ds_pair(), POOL) is None, junk
+        ev = _event_from_pair(ds_pair(), POOL)
+        assert (ev.liquidity_usd, ev.base_reserve, ev.quote_reserve, ev.quote_price_usd) == (2000.0, 0.0, 0.0, 0.0), junk
+        assert _event_from_pair(ds_pair(priceUsd="1e999"), POOL) is None, junk       # no finite figure either way
     monkeypatch.setattr(source_mod, "derive_reserves", lambda pair: (2000.0, 10.0, 100.0))
-    assert _event_from_pair(ds_pair(), POOL).liquidity_usd == 2000.0
+    ev = _event_from_pair(ds_pair(), POOL)
+    assert (ev.liquidity_usd, ev.base_reserve, ev.quote_reserve) == (2000.0, 2000.0, 10.0)
 
 
 def test_an_all_clear_no_channel_delivered_leaves_no_debt_in_the_gate() -> None:
@@ -2121,3 +2215,66 @@ def test_a_late_retry_cannot_reopen_a_cleared_outage_or_overwrite_a_new_one() ->
     every_tick = AlertGate(repeat_seconds=0)
     every_tick.delivered(blind, [DispatchResult("bad", False, "")])
     assert every_tick.owed(blind) == [] and every_tick.take_retry(blind) is None
+
+
+# ----------------------------- lines the fifth review found no test watching --
+
+
+def test_the_audit_log_is_json_whatever_is_written_to_it(tmp_path: Path) -> None:
+    """Every record goes through the same cleaning as `--json`: a figure that is not finite is
+    null, and a label nested past any use is cut. `json.dumps` would write `Infinity`, and
+    would give up on the nesting."""
+    deep: list = []
+    for _ in range(3_000):
+        deep = [deep]
+    audit = AuditLogger(tmp_path / "run.jsonl")
+    audit.write("start", {"dex": deep, "liq": float("inf"), "px": float("nan"), "ok": 1.5})
+    audit.write("tick", {"metrics": {"delta": float("-inf")}})
+    audit.close()
+
+    def not_json(name: str) -> None:
+        raise AssertionError(f"{name} in the audit log")
+
+    lines = (tmp_path / "run.jsonl").read_text(encoding="utf-8").splitlines()
+    first, second = (json.loads(line, parse_constant=not_json) for line in lines)
+    assert (first["liq"], first["px"], first["ok"], second["metrics"]["delta"]) == (None, None, 1.5, None)
+    assert "nested too deeply" in lines[0]
+
+
+def test_the_exchange_tick_row_never_prints_inf(capsys) -> None:
+    """The open interest is kept unclamped for the rule that divides it. What is printed is not."""
+    event = dataclasses.replace(perp(0.0), open_interest_usd=float("inf"), vol_24h_usd=1e15)
+    cex_runner._print_cex_tick(1, event, cex_decision([event]))
+    row = capsys.readouterr().out
+    assert "inf" not in row.lower() and "nan" not in row.lower() and "$" in row
+
+
+def test_a_retry_that_ends_after_its_alert_was_forgotten_leaves_no_debt() -> None:
+    """The sender has to hand the gate the retry a result belongs to. Without it a retry that
+    fails after the alert went away (or after the all-clear) writes a fresh debt, and the next
+    poll sends a retry for an alert that no longer holds."""
+    async def check() -> None:
+        release = asyncio.Event()
+        sends: list = []
+
+        class Hanging(AlertDispatcher):
+            async def dispatch(self, decision, event, header, only=None):
+                sends.append(only)
+                if only:
+                    await release.wait()            # the retry hangs until it is let go
+                return [DispatchResult("push", False, "offline")]
+
+        class Counts:
+            messages_sent = retries = 0
+
+        sender = alert_mod.AlertSender(Hanging([]), stats=Counts())
+        blind = Decision(ACTION_ALERT, "r", {}, KIND_SOURCE_GAP)
+        await sender.offer(blind, reading(0.0, 1000.0), 0.0, 1)             # sent, failed: owed
+        await sender.offer(blind, reading(5.0, 1000.0), 5.0, 2)             # the retry starts and hangs
+        assert sends == [None, ["push"]] and sender.gate.owed(blind) == ["push"]
+        sender.gate.forget(ACTION_ALERT, KIND_SOURCE_GAP)                    # the all-clear
+        release.set()
+        await sender.finish()                                               # the late retry comes back, failed
+        assert sender.gate.owed(blind) == [] and sender.gate.take_retry(blind) is None
+
+    asyncio.run(asyncio.wait_for(check(), 2.0))

@@ -33,6 +33,7 @@ from memecheck.common.verdict import make_verdict
 from memecheck.scanner import runner as scanner_runner
 
 ADDR = "0x1111111111111111111111111111111111111111"
+REAL_RUN_TOKEN = scanner_runner.run_token       # fake_scan replaces the attribute; this is the function
 CLEAN = make_verdict([], None)
 RISKY = make_verdict(["a flag"], None)
 HARD_PASS = make_verdict(["f"] * 4, None)
@@ -241,7 +242,7 @@ def test_a_spot_position_larger_than_the_account_is_still_scanned(monkeypatch, c
     (dict(entry=float("inf")), "entry_price must be a finite number", "nan"),
     (dict(account=1e308, risk=100.0, entry=100.0, stop=99.0, leverage=5.0), "beyond what can be planned", float("inf")),
     # ... and these 0.7.2 ended in a traceback on
-    (dict(entry=1.0, stop=1.0), "entry_price and stop_price cannot be equal", None),
+    (dict(entry=1.0, stop=1.0), "entry_price and stop_price cannot be equal", "nan"),      # no size at all
     (dict(account=-5.0), "account_usd must be positive", asked_notional(-5.0, 1.0, 1.0, 0.9)),
     (dict(risk=0.0), "risk_pct must be in (0, 100]", 0.0),
 ])
@@ -410,11 +411,13 @@ def test_calc_still_works(capsys) -> None:
     assert sides["short"]["liq_price"] == pytest.approx(100 * (1 + 1 / 5 - 0.005))
 
 
-def test_scan_with_a_zero_leverage_extra_is_refused(monkeypatch, capsys) -> None:
+def test_scan_with_a_zero_leverage_extra_scans_and_says_so(monkeypatch, capsys) -> None:
     fake = lambda addr, **kw: ({"verdict": CLEAN, "flags": [], "sources": {}}, 0)  # noqa: E731
     monkeypatch.setattr(cli, "run_token", fake)
-    assert run_main(["scan", ADDR, "--liq", "1", "--lev", "0"]) == 3
-    assert "scan: --lev (the leverage) has to be above zero" in capsys.readouterr().err
+    assert run_main(["scan", ADDR, "--liq", "1", "--lev", "0"]) == 3            # scanned, and not a clean exit
+    captured = capsys.readouterr()
+    assert "scan: --lev (the leverage) has to be above zero (the scan ran without it)" in captured.err
+    assert "LIQUIDATION MATH" not in captured.out
 
 
 # ----------------------------- cex-prep -------------------------------------
@@ -600,7 +603,7 @@ def test_one_exit_code_for_screen_and_plan(scan_exit, level, refuse, expected) -
     assert cli._combined_exit_code(scan_exit, plan, refuse) == expected
 
 
-# ----------------------------- options checked before any request -----------
+# ----------------------------- option values the scan cannot use ------------
 
 
 @pytest.mark.parametrize("extra, words", [
@@ -616,12 +619,50 @@ def test_one_exit_code_for_screen_and_plan(scan_exit, level, refuse, expected) -
     (["--json", "--liq", "0", "--lev", "5"], "scan: --liq (the entry price) has to be above zero"),
     (["--liq", "1", "--lev", "nan"], "scan: --lev (the leverage) has to be above zero"),
 ])
-def test_scan_options_it_cannot_use_stop_it_before_it_asks_anyone(monkeypatch, capsys, extra, words) -> None:
+def test_an_option_the_scan_cannot_use_does_not_stop_the_scan(monkeypatch, capsys, extra, words) -> None:
+    """The fifth review: `scan <honeypot> --buy-size 0` ended in one line, exit 3, before any
+    request. 0.7.2 scanned whatever stood next to the address and said HONEYPOT, exit 2."""
     asked = []
-    monkeypatch.setattr(cli, "run_token", lambda addr, **kw: asked.append(addr) or ({"verdict": HONEYPOT}, 2))
-    assert run_main(["scan", ADDR] + extra) == 3
+
+    def fake(addr, **kw):
+        asked.append(kw)
+        return {"verdict": HONEYPOT, "flags": ["HONEYPOT"], "sources": {}}, 2
+
+    monkeypatch.setattr(cli, "run_token", fake)
+    assert run_main(["scan", ADDR] + extra) == 2
     captured = capsys.readouterr()
-    assert captured.err.strip() == words and captured.out == "" and asked == []
+    assert captured.err.strip() == words + " (the scan ran without it)" and len(asked) == 1
+    assert "LIQUIDATION MATH" not in captured.out
+    # the flags have thresholds of their own; an unusable --max-slippage only loses its own line
+    assert asked[0]["max_slippage_pct"] == (5.0 if "--max-slippage" in extra else 5.0)
+    if "--json" in extra:
+        payload = json.loads(captured.out)
+        assert payload["options_not_used"] == [words[len("scan: "):]] and "liquidation" not in payload
+
+
+@pytest.mark.parametrize("scan_exit, expected", [(0, 3), (1, 1), (2, 2), (3, 3)])
+def test_with_an_option_it_could_not_use_the_scan_never_exits_clean(monkeypatch, capsys, scan_exit, expected) -> None:
+    monkeypatch.setattr(cli, "run_token", lambda addr, **kw: ({"verdict": "x", "flags": [], "sources": {}}, scan_exit))
+    assert run_main(["scan", ADDR, "--buy-size", "0", "--fee-bps", "-1"]) == expected
+    err = capsys.readouterr().err.splitlines()
+    assert len(err) == 2 and all(line.endswith("(the scan ran without it)") for line in err)
+
+
+def test_a_buy_size_the_scan_cannot_use_is_listed_as_not_checked(monkeypatch, capsys) -> None:
+    """End to end on the real scan: the price impact asked for is under NOT CHECKED, the verdict
+    is the token's, and the exit code is not 0."""
+    deep = {"chainId": "ethereum", "dexId": "uniswap", "pairAddress": "0xpool",
+            "baseToken": {"symbol": "TOK", "address": ADDR}, "quoteToken": {"symbol": "Q", "address": "0xquote"},
+            "priceUsd": "0.5", "priceNative": "0.0033", "liquidity": {"usd": 5_000_000.0},
+            "volume": {"h24": 2_500_000.0}, "txns": {"h24": {"buys": 500, "sells": 480}},
+            "marketCap": 50_000_000.0, "fdv": 50_000_000.0, "pairCreatedAt": 1_000_000_000_000}
+    trap = {"honeypotResult": {"isHoneypot": True, "honeypotReason": "cannot sell"}, "simulationSuccess": True,
+            "simulationResult": {"buyTax": 0, "sellTax": 0}, "contractCode": {"openSource": True}, "flags": []}
+    answers(monkeypatch, [("dexscreener.com/latest/dex/tokens", {"pairs": [deep]}), ("honeypot.is", trap)])
+    monkeypatch.setattr(cli, "run_token", scanner_runner.run_token)
+    assert run_main(["scan", ADDR, "--buy-size", "0"]) == 2
+    out = capsys.readouterr().out
+    assert "Verdict: HONEYPOT" in out and "price impact (a buy size of 0.0 is not a positive number)" in out
 
 
 def test_scan_options_it_can_use(monkeypatch, capsys) -> None:
@@ -874,4 +915,141 @@ def test_the_edges_of_the_scan_options(monkeypatch, capsys) -> None:
     for extra in (["--buy-size", "1"], ["--buy-size", "0.5"], ["--fee-bps", "9999"], ["--fee-bps", "0"]):
         assert run_main(["scan", ADDR] + extra) == 0, extra
     assert len(seen) == 4
-    assert run_main(["scan", ADDR, "--fee-bps", "10000"]) == 3 and len(seen) == 4
+    assert run_main(["scan", ADDR, "--fee-bps", "10000"]) == 3 and len(seen) == 5      # scanned, and not a clean exit
+    assert "--fee-bps has to be between 0 and 9999" in capsys.readouterr().err
+
+
+# ----------------------------- lines the fifth review found no test watching --
+
+
+def strict_json(text: str) -> object:
+    """Parsed the way a parser that knows no NaN or Infinity parses it."""
+    def not_json(name: str) -> None:
+        raise AssertionError(f"{name} in what was printed as JSON")
+
+    return json.loads(text, parse_constant=not_json)
+
+
+@pytest.mark.parametrize("argv", [
+    ["calc", "--liq", "1e308", "--lev", "0.5", "--json"],
+    ["plan", "--account", "1000", "--entry", "100", "--stop", "99", "--leverage", "250", "--funding", "0", "--json"],
+    ["prep", ADDR, "--account", "1000", "--entry", "100", "--stop", "99", "--leverage", "250", "--funding", "0", "--json"],
+    ["cex-prep", "XRP", "--account", "1000", "--entry", "2", "--stop", "1.98", "--leverage", "250", "--json"],
+])
+def test_every_command_that_prints_json_prints_json(monkeypatch, capsys, argv) -> None:
+    """Each of these holds a figure that is infinite (a liquidation price past any float, a
+    stop measured against a liquidation distance of zero). `json.dumps` writes that as
+    `Infinity`; every print site has to go through the same cleaning."""
+    fake_scan(monkeypatch, CLEAN)
+    fake_exchange(monkeypatch, "clean")
+    with pytest.raises(SystemExit):
+        cli.main(argv)
+    printed = capsys.readouterr().out
+    assert "Infinity" not in printed and "NaN" not in printed
+    payload = strict_json(printed)
+    holds_null = json.dumps(payload).count("null")
+    assert holds_null >= 1, argv                        # the figure is there, as null
+
+
+def test_the_journal_as_json_is_json(capsys) -> None:
+    journal.log_entry(venue="dex", symbol_or_addr=ADDR, side="long", account_usd=1000.0, entry_price=1.0,
+                      stop_price=0.9, leverage=float("inf"), position_notional_usd=100.0, risk_usd=10.0,
+                      verdict=CLEAN, refused=False, forced=False)
+    assert rows()[0].leverage == float("inf")           # the journal can hold it
+    assert run_main(["journal", "--json"]) == 0
+    printed = capsys.readouterr().out
+    (entry,) = strict_json(printed)
+    assert "Infinity" not in printed and entry["leverage"] is None and entry["position_notional_usd"] == 100.0
+
+
+def flagged_exchange(monkeypatch, flags: list, not_checked: list) -> str:
+    verdict = cex_health.make_cex_verdict(flags, not_checked)
+    monkeypatch.setattr(cex_health, "fetch_cex_ticker", lambda symbol: {"symbol": "PF_XRPUSD"})
+    monkeypatch.setattr(
+        cex_health, "analyze_cex_perp",
+        lambda ticker, side=None: (list(flags), ["a note"], {"funding_per_8h_pct": 0.01, "not_checked": list(not_checked)}),
+    )
+    return verdict
+
+
+@pytest.mark.parametrize("numbers, plan_printed", [(dict(), True), (dict(leverage=-3.0), False)])
+def test_the_cex_prep_screen_lists_its_flags_and_what_it_did_not_check(monkeypatch, capsys, numbers, plan_printed) -> None:
+    flags = ["funding is extreme", "basis blown out"]
+    verdict = flagged_exchange(monkeypatch, flags, ["24h volume (not in the ticker)"])
+    assert verdict.startswith("RISKY")
+    assert cli._run_cex_prep(cex_args(**numbers)) == 1
+    out = capsys.readouterr().out
+    assert "  [!] funding is extreme" in out and "  [!] basis blown out" in out and "(none)" not in out
+    assert "NOT CHECKED" in out and "  [?] 24h volume (not in the ticker)" in out
+    assert f"Verdict: {verdict}" in out and "Side: LONG (inferred from entry/stop)" in out and "  a note" in out
+    assert ("TRADE PLAN" in out) is plan_printed and ("⛔ NO PLAN" in out) is not plan_printed
+    # no flags at all is said as "(none)"
+    flagged_exchange(monkeypatch, [], [])
+    cli._run_cex_prep(cex_args(**numbers))
+    assert "  (none)" in capsys.readouterr().out
+
+
+def test_a_hard_pass_screen_with_no_plan_says_both(monkeypatch, capsys) -> None:
+    verdict = flagged_exchange(monkeypatch, ["a", "b", "c", "d", "e"], [])
+    assert verdict == "HARD PASS"
+    assert cli._run_cex_prep(cex_args(leverage=-3.0, force=True)) == 2          # --force prints a plan; there is none
+    out = capsys.readouterr().out
+    assert out.count("  [!] ") == 5 and "The screen above says HARD PASS." in out and "⛔ NO PLAN" in out
+    assert cli._run_cex_prep(cex_args(leverage=-3.0, force=True, as_json=True)) == 2
+    gate = json.loads(capsys.readouterr().out)["gate"]
+    assert gate["force"] is True and gate["reason"] == "HARD PASS" and gate["refused"] is True
+
+
+def test_what_the_no_plan_rows_of_the_journal_hold(monkeypatch, capsys) -> None:
+    """A run without a plan is in the journal with the numbers that were typed, where they are
+    numbers: the risk in dollars, the leverage asked for, zero for what is not a number."""
+    fake_scan(monkeypatch, CLEAN)
+    cli._run_prep(prep_args(account=2000.0, risk=1.5, entry=float("nan"), stop=0.9))
+    capsys.readouterr()
+    (row,) = rows()
+    assert (row.venue, row.account_usd, row.entry_price, row.stop_price) == ("dex", 2000.0, 0.0, 0.9)
+    assert row.risk_usd == pytest.approx(30.0) and row.leverage == 1.0 and row.refused is True
+    flagged_exchange(monkeypatch, [], ["24h volume (not in the ticker)"])
+    cli._run_cex_prep(cex_args(account=2000.0, risk=1.5, entry=1.0, stop=1.0, leverage=7.0, as_json=True))
+    assert json.loads(capsys.readouterr().out)["gate"]["no_plan"] == "entry_price and stop_price cannot be equal"
+    newest = rows()[0]
+    assert (newest.venue, newest.leverage, newest.entry_price, newest.stop_price) == ("cex", 7.0, 1.0, 1.0)
+    assert newest.risk_usd == pytest.approx(30.0) and newest.account_usd == 2000.0 and newest.refused is True
+    assert newest.notes == "no plan: entry_price and stop_price cannot be equal"
+    # what the screen did not check is in the gate of the JSON as well
+    cli._run_cex_prep(cex_args(entry=1.0, stop=1.0, as_json=True))
+    gate = json.loads(capsys.readouterr().out)["gate"]
+    assert gate["not_checked"] == ["24h volume (not in the ticker)"] and gate["force"] is False
+
+
+def test_a_take_profit_past_any_float_is_no_plan(capsys) -> None:
+    assert run_main(["plan", "--account", "1000", "--entry", "100", "--stop", "96", "--tp", "1e308"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == "" and "beyond what can be planned with" in captured.err
+    assert run_main(["plan", "--account", "1e308", "--risk", "100", "--entry", "1", "--stop", "0.9"]) == 3
+    assert "position notional usd did not come out as a finite number" in capsys.readouterr().err
+    assert run_main(["plan", "--account", "1e308", "--entry", "1", "--stop", "0.9", "--json"]) == 0    # this one is finite
+    strict_json(capsys.readouterr().out)
+
+
+def test_with_no_size_to_simulate_the_price_impact_is_listed_as_not_checked(monkeypatch, capsys) -> None:
+    """Entry equal to stop, or an entry of zero: the risk and the stop give no purchase size.
+    The scan is told so, and lists the price impact under NOT CHECKED."""
+    calls = fake_scan(monkeypatch, CLEAN)
+    for numbers in (dict(entry=1.0, stop=1.0), dict(entry=0.0, stop=0.9)):
+        assert cli._run_prep(prep_args(**numbers)) == 3
+        size = calls[-1]["buy_size_usd"]
+        assert size != size                              # not-a-number: handed on, for the scan to list
+    capsys.readouterr()
+    deep = {"chainId": "ethereum", "dexId": "uniswap", "pairAddress": "0xpool",
+            "baseToken": {"symbol": "TOK", "address": ADDR}, "quoteToken": {"symbol": "Q", "address": "0xquote"},
+            "priceUsd": "0.5", "priceNative": "0.0033", "liquidity": {"usd": 5_000_000.0},
+            "volume": {"h24": 2_500_000.0}, "txns": {"h24": {"buys": 500, "sells": 480}},
+            "marketCap": 50_000_000.0, "fdv": 50_000_000.0, "pairCreatedAt": 1_000_000_000_000}
+    fine = {"honeypotResult": {"isHoneypot": False}, "simulationSuccess": True,
+            "simulationResult": {"buyTax": 0, "sellTax": 0}, "contractCode": {"openSource": True}, "flags": []}
+    answers(monkeypatch, [("dexscreener.com/latest/dex/tokens", {"pairs": [deep]}), ("honeypot.is", fine)])
+    monkeypatch.setattr(scanner_runner, "run_token", REAL_RUN_TOKEN)
+    assert cli._run_prep(prep_args(entry=1.0, stop=1.0)) == 3
+    out = capsys.readouterr().out
+    assert "price impact (a buy size of nan is not a positive number)" in out and "Verdict: INCOMPLETE" in out

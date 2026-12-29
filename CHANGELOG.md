@@ -21,13 +21,17 @@ inputs. Of the 11,985 answers that 0.7.2 flagged among its default
 20,000, none has a lower verdict or fewer flags now, and on its 2,000
 tapes (288,980 ticks) the monitor's rules never say less on any tick
 than they did. The same script compares which pool is scanned (20,000
-lists of pools), the verdict `prep` reports (5,000 runs), when a channel
-that was down gets an alert (2,000 tapes), what `cex-watch` says of
-odd tickers (15,000 polls) and the verdict `cex-prep` reports (5,000
-runs); in none of them does this version say less or say it later. Two things are outside the rule on purpose: the planner
-uses Kraken's own margin schedule also where it is lower than the old
-table, and `watch` takes a poll for a reading only if its figures can
-be a pool's (see below).
+lists of pools), the verdict `prep` reports (5,000 runs), whole runs of
+`scan` and `prep` with only the HTTP request replaced (6,000), when
+channels that were down get an alert (2,000 tapes), how `watch` reads a
+poll (4,000 sequences), what `cex-watch` says of odd tickers (15,000
+polls) and the verdict `cex-prep` reports (5,000 runs); in none of them
+does this version say less or say it later. Four things are outside the
+rule on purpose, and the README names them: the planner uses Kraken's
+own margin schedule also where it is lower than the old table; a plain
+`prep` plans a spot purchase, without the leveraged plan's warnings;
+`--chain` no longer falls back to the pools of other chains; and
+`watch` does not take a liquidity of infinity for a reading.
 
 ### The "100% recall" claim is withdrawn
 
@@ -85,18 +89,30 @@ be a pool's (see below).
   "red flags".
 - The pools' figures are added as 0.7.2 added them: whole numbers
   exactly, however large, so two counts of plus and minus 10^400 cancel
-  and the real counts decide, and floats by Python's own `sum`. A
+  and the real counts decide, and floats by Python's own `sum`. A zero
+  is the whole number 0 however a pool wrote it, and the two liquidity
+  ratios are divided on the sums as they came. A
   liquidity, volume, market-cap or fully-diluted figure of 10^15 dollars
   or more, above or below zero, still takes part in the comparisons, and
   the check it belongs to is also listed as not checked, so a scan in
   which a pool reports one does not come out clean.
 - Every `--json` output is JSON. A figure that is not a finite number
   (a token symbol that was the number Infinity, copied as it came) is
-  written as `null`; 0.7.2 printed `NaN` and `Infinity`.
+  written as `null`; 0.7.2 printed `NaN` and `Infinity`. A label nested
+  deeper than 64 levels is cut there.
 - Where DexScreener gives no liquidity figure (bonding-curve pools), a
   Solana token's thin-liquidity check runs on RugCheck's figure.
 - `--buy-size`, `--max-slippage`, `--fee-bps`, `--liq` and `--lev` are
-  checked before any request; values that cannot be used exit 3.
+  checked. A value that cannot be used does not stop the scan, which ran
+  whatever stood next to the address in 0.7.2: the token is scanned, a
+  line on stderr names the option left out, and the exit code is 3
+  unless the scan itself says 1 or 2.
+- A price impact too large for a float (a pool reporting a liquidity of
+  1e-310) is flagged, as it was; it is not a figure that "could not be
+  worked out".
+- GeckoTerminal fallback: a transaction count of `""` or `[]` is read as
+  no trades, as it was, and a pool with a count that is no count is kept
+  with that side unknown. Each side is read by itself.
 - `--chain` accepts short names (`eth`, `arb`, `matic`, `op`, `avax`,
   `bnb`, `sol`). If the token has no pool on the requested chain, the
   scan reports that and still shows any contract flags. Flags from
@@ -123,14 +139,14 @@ be a pool's (see below).
   of zero and trips the critical floor, and is not switched away from.
   Up to 0.7.2 each of the three produced a line on stderr and nothing
   else: no tick, no alert, no audit record.
-- No answer, however oddly shaped, ends the stream. In `watch` a poll
-  is a reading only if its figures can be a pool's: finite prices that
-  are not zero, a quote-token price above zero, positive reserves (a
-  reserve that is not one is passed over for the pool's dollar
-  liquidity). Otherwise the poll is logged as failed, and three in a row
-  raise an alert. This is a difference from 0.7.2 on purpose. It
-  computed with whatever it was given, could fire on the result, and
-  could take it for the baseline.
+- No answer, however oddly shaped, ends the stream. In `watch` the
+  liquidity of a poll is the figure 0.7.2 worked out whenever that is a
+  finite number: zero or below is a reading of zero (the critical
+  floor), as it fired then. A liquidity that comes out infinite or as no
+  number is not a reading; if the poll holds nothing else to read, it is
+  logged as failed, and three in a row raise an alert. This is a
+  difference from 0.7.2 on purpose: it took an infinite figure for a
+  reading, also for its baseline, and then fired on every later reading.
 - Each windowed rule counts consecutive ticks separately for each reference
   and fires when either count reaches its threshold. The display shows the
   lower of the two changes. The references are the most
@@ -193,8 +209,9 @@ be a pool's (see below).
   the account or with its stop above the entry, a number that cannot be
   used), `prep` still scans the token, at the purchase size the risk and
   the stop ask for, and `cex-prep` still prints its screen. A `HONEYPOT`
-  or `HARD PASS` is exit code 2 then too. 0.7.2 planned with any number
-  and always reached the verdict.
+  or `HARD PASS` is exit code 2 then too. 0.7.2 planned with a stop on
+  either side of the entry, a negative leverage and `nan`, and reached
+  the verdict with each.
 - A short's target at or below a price of zero is shown as not reachable.
 - Numbers `plan` cannot use end in one line and exit code 3, and so do
   numbers whose plan does not come out in finite figures.
@@ -211,7 +228,7 @@ be a pool's (see below).
 - Blog post corrected and marked as corrected.
 
 ### Tests and CI
-- 269 → 897 tests. No test can reach the network (a connection attempt
+- 269 → 935 tests. No test can reach the network (a connection attempt
   fails the test) or write to the home folder (the prep tests used to
   write to the real `~/.memecheck/journal.sqlite`).
 - CI also runs on Python 3.13 and 3.14. One new job builds the wheel,

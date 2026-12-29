@@ -30,6 +30,10 @@ _SUBCOMMANDS = {
 }
 
 
+# The price impact `scan --max-slippage` asks to stay under when it is given none it can use.
+DEFAULT_MAX_SLIPPAGE_PCT = 5.0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="memecheck",
@@ -63,7 +67,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="USD size for the exit-liquidity simulator (price impact at this size)",
     )
     scan.add_argument(
-        "--max-slippage", type=float, dest="max_slippage", default=5.0,
+        "--max-slippage", type=float, dest="max_slippage", default=DEFAULT_MAX_SLIPPAGE_PCT,
         help="target price-impact in %% for max-safe-buy estimate (default 5)",
     )
     scan.add_argument(
@@ -519,37 +523,41 @@ def _prepend_implicit_subcommand(argv: list[str]) -> list[str]:
     return argv
 
 
-def _scan_input_problem(args: argparse.Namespace) -> Optional[str]:
-    """Why the scan cannot be run with these options, if it cannot. Checked before any request."""
+def _scan_option_problems(args: argparse.Namespace) -> list[str]:
+    """The option values the scan cannot use, in words. The scan runs all the same."""
+    problems: list[str] = []
     if (args.liq is None) != (args.lev is None):
-        return "--liq and --lev go together (the entry price and the leverage)"
-    if args.liq is not None:
+        problems.append("--liq and --lev go together (the entry price and the leverage)")
+    elif args.liq is not None:
         problem = _liq_input_problem(args.liq, args.lev)
         if problem:
-            return problem
+            problems.append(problem)
     if args.buy_size is not None and not (math.isfinite(args.buy_size) and args.buy_size > 0):
-        return "--buy-size has to be a dollar amount above zero"
+        problems.append("--buy-size has to be a dollar amount above zero")
     if not (math.isfinite(args.max_slippage) and args.max_slippage > 0):
-        return "--max-slippage has to be a percentage above zero"
+        problems.append("--max-slippage has to be a percentage above zero")
     if args.fee_bps is not None and not 0 <= args.fee_bps < 10_000:
-        return "--fee-bps has to be between 0 and 9999 (basis points)"
-    return None
+        problems.append("--fee-bps has to be between 0 and 9999 (basis points)")
+    return problems
 
 
 def _run_scan(args: argparse.Namespace) -> int:
-    problem = _scan_input_problem(args)
-    if problem:
-        print(f"scan: {problem}", file=sys.stderr)
-        return 3
+    # An option value that cannot be used does not stop the scan. Up to 0.7.2 the
+    # token was scanned whatever stood next to it, and a honeypot must not go
+    # unreported because of a mistyped option. The scan runs, what needed the
+    # option is left out and said to be, and the exit code is then never 0.
+    problems = _scan_option_problems(args)
+    slippage_usable = math.isfinite(args.max_slippage) and args.max_slippage > 0
     result, code = run_token(
         args.address.strip(),
         forced_chain=args.chain,
         as_json=args.as_json,
-        buy_size_usd=args.buy_size,
-        max_slippage_pct=args.max_slippage,
+        buy_size_usd=args.buy_size,         # one that is not above zero is listed by the scan as not checked
+        # only the "to stay under N%" line reads this; the flags have thresholds of their own
+        max_slippage_pct=args.max_slippage if slippage_usable else DEFAULT_MAX_SLIPPAGE_PCT,
         fee_bps_override=args.fee_bps,
     )
-    if args.liq is not None and args.lev is not None:
+    if args.liq is not None and args.lev is not None and _liq_input_problem(args.liq, args.lev) is None:
         result["liquidation"] = liq_report_dict(args.liq, args.lev)
         if not args.as_json:
             liq_report(args.liq, args.lev)
@@ -563,6 +571,12 @@ def _run_scan(args: argparse.Namespace) -> int:
         result["deployer_history"] = {"skipped": True, "reason": _DEPLOYER_OFF}
         if not args.as_json:
             print(f"\n  ↻ --check-deployer: {_DEPLOYER_OFF}")
+    if problems:
+        result["options_not_used"] = problems
+        for problem in problems:
+            print(f"scan: {problem} (the scan ran without it)", file=sys.stderr)
+        if code not in (1, 2):
+            code = 3
     if args.as_json:
         print(_dumps(result, indent=2, default=str))
     return code
@@ -961,8 +975,8 @@ def _run_prep(args: argparse.Namespace) -> int:
     return _combined_exit_code(scan_exit, plan, refuse=False)
 
 
-def _asked_size(args: argparse.Namespace) -> Optional[float]:
-    """The position the risk and the stop ask for, or None when the numbers give none.
+def _asked_size(args: argparse.Namespace) -> float:
+    """The position the risk and the stop ask for; not-a-number when they give none.
 
     It is the size 0.7.2 planned and simulated the purchase at, whatever it was.
     A size that is not a positive number is handed on as it is: the scan then
@@ -973,7 +987,7 @@ def _asked_size(args: argparse.Namespace) -> Optional[float]:
     try:
         return float(asked_notional(args.account, args.risk, args.entry, args.stop))
     except (ZeroDivisionError, OverflowError, TypeError, ValueError):
-        return None
+        return math.nan         # no size at all (entry of zero, entry equal to stop): the scan says so
 
 
 def _finite_or_zero(x: Any) -> float:

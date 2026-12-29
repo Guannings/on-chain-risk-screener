@@ -279,20 +279,30 @@ def test_the_watch_rules_table_is_the_decision_config() -> None:
     assert "the oldest reading inside the last `W` seconds, the only one 0.7.2 used" in flat(text)
     assert RESUME_AFTER == 3 and "The all-clear goes out once three readings have arrived in a row" in flat(text)
     assert "takes its baseline `L_0` from the first reading that has liquidity in it" in flat(text)
-    # which polls are readings
+    # what a poll is read as
     from memecheck.monitor.source import _event_from_pair
-    from tests.test_monitor_gaps import POOL, ds_pair
+    from tests.test_monitor_gaps import POOL, as_0_7_2_read_the_pool, ds_pair
 
-    assert _event_from_pair(ds_pair(), POOL).liquidity_usd == 2000.0
-    for not_a_pool in (ds_pair(priceUsd="-0.5"), ds_pair(priceNative="1e999"), ds_pair(priceUsd="nan"),
-                       ds_pair(priceUsd="1e999"), ds_pair(priceNative="0")):
-        assert _event_from_pair(not_a_pool, POOL) is None, not_a_pool
-    for odd_reserve in (-10.0, float("inf"), "-0.5", "0", float("nan")):
-        passed_over = _event_from_pair(ds_pair(liquidity={"usd": 2000.0, "base": 2000.0, "quote": odd_reserve}), POOL)
-        assert (passed_over.liquidity_usd, passed_over.quote_reserve) == (pytest.approx(2000.0), pytest.approx(10.0)), odd_reserve
-    assert _event_from_pair(ds_pair(liquidity={"base": 2000.0, "quote": -10.0}), POOL) is None     # nothing left to read
-    assert "**A poll is a reading only if its figures can be a pool's.**" in text
-    assert "A reserve that is not a positive, finite number is passed over for the pool's dollar liquidity" in flat(text)
+    assert _event_from_pair(ds_pair(), POOL).liquidity_usd == 2000.0 == as_0_7_2_read_the_pool(ds_pair())
+    assert "**A poll's liquidity is the figure 0.7.2 worked out, whenever that is a finite number.**" in flat(text)
+    # zero or below: a reading of zero, which is the floor
+    for drained in (ds_pair(liquidity={"usd": 2000.0, "base": 2000.0, "quote": "0"}), ds_pair(priceUsd="-0.5")):
+        assert as_0_7_2_read_the_pool(drained) <= 0
+        assert _event_from_pair(drained, POOL).liquidity_usd == 0.0
+    assert ("Figures that put it at zero or below (a reserve of `\"0\"` next to a healthy dollar figure, a negative "
+            "price) are a reading of zero, which is the critical floor") in flat(text)
+    # above zero: taken as it is, also where mine would have read the dollar figure
+    odd = ds_pair(liquidity={"usd": 2000.0, "base": -5.0, "quote": 1.0})
+    assert _event_from_pair(odd, POOL).liquidity_usd == as_0_7_2_read_the_pool(odd) == 200.0
+    assert "A figure above zero is taken as it is." in flat(text)
+    # infinite, or no number: not a reading; read from what else the poll holds, or a poll without a reading
+    for not_one in (ds_pair(priceUsd="1e999"), ds_pair(priceUsd="nan"), ds_pair(liquidity={"usd": "1e999"})):
+        assert _event_from_pair(not_one, POOL) is None, not_one
+    kept = _event_from_pair(ds_pair(liquidity={"usd": 2000.0, "base": 2000.0, "quote": float("inf")}), POOL)
+    assert kept.liquidity_usd == pytest.approx(2000.0)
+    assert ("A liquidity that comes out infinite, or as no number at all, is not a reading. The poll is then read "
+            "from whatever else it holds, and if that is nothing it is a poll without a reading") in flat(text)
+    assert "0.7.2 took an infinite figure for a reading, also for its baseline" in flat(text)
     # a channel that failed is tried again on the very next poll, and one try at a time
     from memecheck.monitor.action.alert import AlertGate, DispatchResult
     from memecheck.monitor.decision import ACTION_EXECUTE, KIND_CRITICAL_FLOOR, Decision
@@ -441,7 +451,14 @@ def test_the_old_claims_are_quoted_only_as_corrections() -> None:
     assert "The rule thresholds aren't just hand-picked" not in README
     assert "Withdrawn in v0.8.0." in CHANGELOG
     assert "Hundred percent recall on a corpus of four" not in BLOG
-    assert "*Corrected December 2026." in BLOG
+    assert "*Revised December 2026." in BLOG and "first reported a hundred percent recall" in FLAT_BLOG
+    # the post is in the owner's voice: it says where the old figure came from and what it is now,
+    # without a sentence that passes judgement (asked for on 2026-12-29)
+    for blunt in ("That number was wrong", "had the numbers and the direction wrong", "not a measure of anything",
+                  "cannot test the rules at all"):
+        assert blunt not in FLAT_BLOG, blunt
+    assert "That figure came from how the tapes were put together more than from the rules" in FLAT_BLOG
+    assert "replayed one tape at a time it is one in four" in FLAT_BLOG
 
 
 # ----------------------------- margin schedules ------------------------------
@@ -828,3 +845,45 @@ def test_what_the_page_says_about_calc_and_the_senders() -> None:
     assert inspect.signature(alert._post).parameters["timeout"].default == 10
     assert "POST uses a 10-second timeout" in flat(section("How the alert dispatcher fans out"))
     assert "Raydium decoder" not in README and "live-verified" not in README
+
+
+def test_what_the_page_says_of_options_and_numbers_that_cannot_be_used() -> None:
+    import argparse
+    import math
+
+    from memecheck.common.position import compute_plan
+
+    def options(**over) -> argparse.Namespace:
+        base = dict(liq=None, lev=None, buy_size=None, max_slippage=5.0, fee_bps=None)
+        base.update(over)
+        return argparse.Namespace(**base)
+
+    assert cli._scan_option_problems(options()) == []
+    for odd in (dict(buy_size=0.0), dict(liq=1.0), dict(fee_bps=10000)):
+        assert len(cli._scan_option_problems(options(**odd))) == 1, odd
+    assert ("An option value the scan cannot use (a `--buy-size` of zero, `--liq` without `--lev`, a `--fee-bps` of "
+            "10000) does not stop it. The token is scanned, one line on stderr says which option was left out, the "
+            "JSON carries it as `options_not_used`, and the exit code is 3 unless the scan itself says 1 or 2.") in FLAT_README
+    assert ("`--buy-size`, `--max-slippage`, `--fee-bps`, `--liq` and `--lev` are checked. A value that cannot be "
+            "used does not stop the scan") in FLAT_CHANGELOG
+    # an entry equal to the stop gives no purchase size at all
+    numbers = argparse.Namespace(account=1000.0, risk=1.0, entry=1.0, stop=1.0)
+    assert math.isnan(cli._asked_size(numbers))
+    assert ("Where the numbers give no size at all (an entry equal to the stop), the price impact is listed under "
+            "`NOT CHECKED`.") in FLAT_README
+    # an account of 1e308 can be planned with; all of it at risk cannot
+    plan = compute_plan(account_usd=1e308, risk_pct=1.0, entry_price=1.0, stop_price=0.9)
+    assert math.isfinite(plan.position_notional_usd)
+    with pytest.raises(ValueError, match="beyond what can be planned with"):
+        compute_plan(account_usd=1e308, risk_pct=100.0, entry_price=1.0, stop_price=0.9)
+    assert "(an account of 1e308 with all of it at risk)" in FLAT_README
+    # what 0.7.2 planned with, as the changelog now says it
+    assert ("0.7.2 planned with a stop on either side of the entry, a negative leverage and `nan`, and reached the "
+            "verdict with each.") in FLAT_CHANGELOG
+    # the four things outside the rule, as a list of four
+    assert "Four things are outside that rule, on purpose:" in FLAT_README
+    held = section("Corrections (version 0.8.0, December 2026)")
+    between = held[held.index("rule, on purpose:"):held.index("`scripts/compare_with_0_7_2.py` runs this version")]
+    listed = [line for line in between.splitlines() if line.startswith("- ")]
+    assert len(listed) == 4
+    assert [line.split()[1] for line in listed] == ["The", "A", "`--chain`", "`watch`"]

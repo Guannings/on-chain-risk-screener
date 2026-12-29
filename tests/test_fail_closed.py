@@ -29,7 +29,7 @@ from memecheck.common.analyzers import (
     honeypot_not_run,
     lp_locked_pct,
 )
-from memecheck.common.format import HUGE, booleans_as_figures, measure, number, obj
+from memecheck.common.format import HUGE, booleans_as_figures, measure, number, obj, total
 from memecheck.common.sources import _liq_of, fetch_dex_pairs, fetch_dexscreener, normalise_chain
 from memecheck.common.verdict import (
     EXIT_CLEAN,
@@ -1097,7 +1097,21 @@ def test_geckoterminal_answers_in_odd_shapes_fall_through(monkeypatch) -> None:
     assert primary["txns"] == {}                               # counts GT did not give are not zeros
     counted = dict(good_pool, attributes=dict(good_pool["attributes"], transactions={"h24": {"buys": 3, "sells": 4}}))
     assert gt_mod._gt_pool_to_ds_pair(counted, "solana")["txns"] == {"h24": {"buys": 3, "sells": 4}}
-    assert gt_mod._gt_pool_to_ds_pair({"attributes": dict(good_pool["attributes"], transactions={"h24": {"buys": "x", "sells": 1}})}, "solana") is None
+    # Counts that are not counts. 0.7.2 read each as `int(x or 0)`: "" and [] were no trades.
+    # The fifth review: reading them strictly dropped the whole pool, and with it every flag
+    # the pool raised (a thin, young pool came out as NO DATA).
+    def counts_of(buys: object, sells: object) -> object:
+        odd = {"attributes": dict(good_pool["attributes"], transactions={"h24": {"buys": buys, "sells": sells}})}
+        return gt_mod._gt_pool_to_ds_pair(odd, "solana")["txns"]
+
+    assert counts_of(7, "") == {"h24": {"buys": 7, "sells": 0}} == counts_of(7, []) == counts_of(7.9, {})
+    assert counts_of("12", False) == {"h24": {"buys": 12, "sells": 0}}
+    # text that is no number, infinity: that side is unknown, the other is kept, and so is the pool
+    assert counts_of("x", 1) == {"h24": {"sells": 1}} and counts_of(3, float("inf")) == {"h24": {"buys": 3}}
+    assert counts_of("x", float("nan")) == {} and counts_of(None, None) == {}
+    # one side stated, the other not: the side that is there counts (the fifth review's follow-up:
+    # buys missing and 2,000 sells lost the sell-pressure flag 0.7.2 raised)
+    assert counts_of(None, 2000) == {"h24": {"sells": 2000}} and counts_of(7, None) == {"h24": {"buys": 7}}
 
 
 def test_the_rate_limit_label_is_not_given_to_words_that_contain_rate() -> None:
@@ -1742,3 +1756,109 @@ def test_what_a_command_prints_as_json_is_json(monkeypatch, capsys) -> None:
     result, _code = scanner_runner.run_token(SOL, as_json=True)
     assert result["sources"]["dexscreener"]["metrics"]["quote_symbol"] is None
     json.dumps(result, allow_nan=False)
+
+
+# ----------------------------- the fifth review -----------------------------
+
+
+def nested(depth: int) -> list:
+    """[[[...]]], `depth` lists deep, built without recursion."""
+    inner: list = []
+    for _ in range(depth - 1):
+        inner = [inner]
+    return inner
+
+
+@pytest.mark.parametrize("depth", [70, 1_500, 20_000])
+def test_a_label_nested_a_thousand_deep_does_not_end_the_scan(monkeypatch, capsys, depth) -> None:
+    """A token symbol that is a list nested 1,500 deep ended `scan` in a RecursionError after
+    its verdict was printed (exit 1 for a HONEYPOT) and `scan --json` before anything was."""
+    from memecheck.common.format import json_safe
+
+    deep = nested(depth)
+    cleaned = json_safe({"label": deep, "figure": float("inf"), "kept": [1, [2, [3.5, float("nan")]]]})
+    assert cleaned["figure"] is None and cleaned["kept"] == [1, [2, [3.5, None]]]
+    json.dumps(cleaned, allow_nan=False)                # whatever comes out can be written, on any Python
+    level, levels = cleaned["label"], 1
+    while isinstance(level, list) and level:
+        level, levels = level[0], levels + 1
+    assert level == "(nested too deeply to show)" and levels == 64
+    assert json_safe(nested(10)) == nested(10)          # what is not that deep is left as it is
+    assert json_safe(float("nan")) is None and json_safe("x") == "x" and json_safe((1, float("inf"))) == [1, None]
+
+    odd = pair(chain="ethereum", baseToken={"symbol": deep, "address": EVM})
+    trap = {"honeypotResult": {"isHoneypot": True, "honeypotReason": "cannot sell"}, "simulationSuccess": True,
+            "simulationResult": {"buyTax": 0, "sellTax": 0}, "contractCode": {"openSource": True}}
+    monkeypatch.setattr(scanner_runner, "fetch_dex_pairs", lambda a, c=None: found(odd))
+    monkeypatch.setattr(scanner_runner, "fetch_honeypot", lambda a, cid: trap)
+    monkeypatch.setattr(cli, "run_token", scanner_runner.run_token)
+    for argv in (["scan", EVM], ["scan", EVM, "--json"]):
+        with pytest.raises(SystemExit) as stop:
+            cli.main(argv)
+        printed = capsys.readouterr().out
+        assert stop.value.code == 2, argv               # the verdict's exit code, not a traceback's
+        if "--json" in argv:
+            assert json.loads(printed)["verdict"].startswith("HONEYPOT")
+        else:
+            assert "Verdict: HONEYPOT" in printed
+
+
+def test_a_price_impact_beyond_any_figure_is_a_flag(monkeypatch) -> None:
+    """A pool reporting a liquidity of 1e-310: buying anything moves the price by more than a
+    float can say. 0.7.2 flagged it ("inf% above displayed"); dropping it as "not a figure"
+    turned a HARD PASS that `prep` refused into a RISKY whose plan was printed."""
+    tiny = pair(chain="ethereum", liquidity={"usd": 1e-310})
+    flags, notes, metrics = scanner_runner._analyze_exit_liquidity(tiny, 1_000.0, 5.0, None)
+    assert flags == ["Buying $1.00K here moves the price beyond any figure above displayed — this pool is too "
+                     "thin for your intended size."]
+    assert metrics["supported"] is True and "not_checked" not in metrics
+    assert any("no upper limit" in note for note in notes)
+    # ... also with the reserves given and the quote side next to nothing
+    assert scanner_runner._analyze_exit_liquidity(
+        pair(chain="ethereum", liquidity={"usd": 80_000.0, "base": 1e6, "quote": 1e-310}), 100.0, 5.0, None)[0]
+    # an impact that is no figure at all is still listed as not checked, not flagged
+    monkeypatch.setattr(scanner_runner, "round_trip_slippage", lambda *a, **k: {"price_impact_pct": float("nan")})
+    assert scanner_runner._analyze_exit_liquidity(pair(chain="ethereum"), 100.0, 5.0, None)[0] == []
+
+
+@pytest.mark.parametrize("zero", [0.0, 0, False, -0.0])
+def test_a_pool_reporting_zero_does_not_turn_whole_numbers_into_floats(zero) -> None:
+    """The fourth review's case with a second pool whose sells are `0.0`. 0.7.2's `x or 0`
+    made every zero the whole number 0; as a float it turned the sum into one, and the
+    flag (one sell over 1.5 times the buys) was lost in the rounding."""
+    big = pair(txns={"h24": {"buys": 2 ** 53, "sells": 3 * 2 ** 52 + 1}})
+    other = pair(txns={"h24": {"buys": 0, "sells": zero}})
+    assert total([3 * 2 ** 52 + 1, zero]) == 3 * 2 ** 52 + 1 and isinstance(total([3 * 2 ** 52 + 1, zero]), int)
+    assert "Sells heavily outpacing buys — distribution underway." in analyze_dexscreener(big, [big, other])[0]
+    assert "Sells heavily outpacing buys — distribution underway." in analyze_dexscreener(big, [other, big])[0]
+
+
+def test_the_ratios_are_worked_out_on_the_figures_as_given() -> None:
+    """Whole numbers divide exactly. 34587645138205406 over 1152921504606846977 is just under
+    0.03 (flag), and the floats of the two divide to 0.03 itself (no flag); the same for a
+    volume of 50.00000000000001 times the liquidity."""
+    from memecheck.common.format import ratio
+
+    assert ratio(34587645138205406, 1152921504606846977) < 0.03 == float(34587645138205406) / float(1152921504606846977)
+    assert ratio(450359962737049790, 9007199254740995) > 50.0 == float(450359962737049790) / float(9007199254740995)
+    assert ratio(1, 0) is None and ratio(1.5, 0.0) is None and ratio(10 ** 400, 10 ** 399) == 10.0
+    assert ratio(10 ** 400, 3) == float("inf") and ratio(10 ** 400, 2.0) == float("inf")
+    undefined = ratio(float("inf"), float("inf"))
+    assert undefined != undefined
+    low = pair(liquidity={"usd": 34587645138205406}, marketCap=1152921504606846977, volume={"h24": 1})
+    assert any(f.startswith("Liq/MC ratio 0.030 is very low") for f in analyze_dexscreener(low, [low])[0])
+    churn = pair(liquidity={"usd": 9007199254740995}, volume={"h24": 450359962737049790}, marketCap=None, fdv=None)
+    assert any(f.startswith("Volume is 50x liquidity") for f in analyze_dexscreener(churn, [churn])[0])
+    # two pools: the sum is divided, and it is the whole number
+    half = pair(liquidity={"usd": 17293822569102703}, marketCap=1152921504606846977, volume={"h24": 1})
+    assert any(f.startswith("Liq/MC ratio 0.030 is very low") for f in analyze_dexscreener(half, [half, half])[0])
+
+
+def test_a_count_too_large_for_a_float_does_not_cost_the_rest_of_the_market_data() -> None:
+    odd = pair(txns={"h24": {"buys": 10 ** 400, "sells": 5}}, liquidity={"usd": 9_000.0})
+    flags, _notes, metrics = analyze_dexscreener(odd, [odd])
+    assert any(f.startswith("Thin liquidity ($9.00K)") for f in flags)
+    assert not any("could not be read" in item for item in metrics["not_checked"])
+    assert "buy/sell balance (non-finite transaction count)" in metrics["not_checked"]
+    flipped = pair(txns={"h24": {"buys": 5, "sells": 10 ** 400}})
+    assert "Sells heavily outpacing buys — distribution underway." in analyze_dexscreener(flipped, [flipped])[0]
