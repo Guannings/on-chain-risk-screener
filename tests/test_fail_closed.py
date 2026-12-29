@@ -1248,7 +1248,7 @@ def test_what_was_found_is_kept_when_the_rest_cannot_be_read(monkeypatch) -> Non
     result, code = scan(monkeypatch, SOL, found(pair()), rug=report)
     assert (result["verdict"], code) == ("HARD PASS", 1)
 
-    monkeypatch.setattr(analyzers, "raw_measure", number_that_breaks)
+    monkeypatch.setattr(analyzers, "raw_number", number_that_breaks)     # the reader the pools' figures go through
     broken = pair(liquidity={"usd": "boom"})
     flags, _notes, metrics = analyze_dexscreener(broken, [broken])
     assert flags == [] and metrics["liquidity_usd"] is None
@@ -1587,3 +1587,58 @@ def test_a_pass_on_the_assumed_chain_is_no_verdict_in_the_json(monkeypatch) -> N
     monkeypatch.setattr(scanner_runner, "fetch_honeypot", lambda a, cid: trap)
     result, code = memecheck.run_token(EVM, as_json=True)
     assert result["sources"]["honeypot"]["metrics"]["is_honeypot"] is True and code == 2
+
+
+# ----------------------------- sums as 0.7.2 added them ---------------------
+
+
+def test_whole_numbers_are_added_exactly_however_large() -> None:
+    """Found by the comparison with 0.7.2 on a second seed: two pools with buy counts of
+    plus and minus 10**400. Python adds whole numbers exactly, so in 0.7.2 they cancelled,
+    the real counts remained and the sell-pressure flag was raised. As floats they are
+    infinity minus infinity, which is not a number, and the flag was lost."""
+    from memecheck.common.format import as_float, raw_number, total
+
+    huge = 10 ** 400
+    assert total([huge, -huge, 0, 0, 400]) == 400.0
+    assert total([huge, 400]) == float("inf") and total([-huge]) == float("-inf")
+    assert total([huge, 1.5]) == float("inf")                       # a float met it: 0.7.2 ended in a traceback there
+    assert total([1e308, 1e308]) == float("inf")
+    mixed = total([float("inf"), float("-inf"), 5])
+    assert mixed != mixed                                           # infinities of both signs: not a number, as it was
+    assert total([]) == 0.0 and total([True, True, False]) == 2.0
+    assert [raw_number(x) for x in (7, True, False, 2.5, "3", "1e999", None, "x", float("nan"), [1])] == [
+        7, 1, 0, 2.5, 3.0, float("inf"), None, None, None, None]
+    assert isinstance(raw_number(huge), int) and as_float(huge) == float("inf") and as_float(-huge) == float("-inf")
+
+    pools = [pair(txns={"h24": {"buys": huge, "sells": 0}}), pair(txns={"h24": {"buys": -huge, "sells": 0}}),
+             pair(txns={"h24": {"buys": 0, "sells": 2000}}), pair(txns={"h24": {"buys": 400, "sells": 3}})]
+    flags, notes, metrics = analyze_dexscreener(pools[0], pools)
+    assert "Sells heavily outpacing buys — distribution underway." in flags
+    assert (metrics["buys_24h"], metrics["sells_24h"]) == (400, 2003)
+    assert not any("non-finite" in item for item in metrics["not_checked"])
+    # the same for the dollar figures: plus and minus 10**400 of liquidity leave the real pools' total
+    pools = [pair(liquidity={"usd": huge}), pair(liquidity={"usd": -huge}), pair(liquidity={"usd": 5_000})]
+    flags, notes, metrics = analyze_dexscreener(pools[0], pools)
+    assert metrics["liquidity_usd"] == 5_000.0 and any(flag.startswith("Thin liquidity ($5.00K)") for flag in flags)
+
+
+@pytest.mark.parametrize("huge", [10 ** 400, "1e999", float("inf"), 1e15, 5e20])
+def test_a_dollar_figure_beyond_any_market_is_not_a_check_that_ran(monkeypatch, huge) -> None:
+    """A liquidity of 10**400 dollars makes a pool look bottomless: no thin-liquidity flag,
+    no low ratio. 0.7.2 ended in a traceback on the whole number and called the token
+    clean on the float. The comparisons still run on it; the scan is not called clean."""
+    odd = pair(liquidity={"usd": huge})
+    flags, notes, metrics = analyze_dexscreener(odd, [odd])
+    assert "liquidity size (the figure reported is not one a market has)" in metrics["not_checked"]
+    assert not any(flag.startswith("Thin liquidity") for flag in flags)
+    result, code = scan(monkeypatch, SOL, found(odd), rug=rug_report())
+    assert code != 0 and not result["complete"]
+    for field, what in (("marketCap", "market cap"), ("volume", "24h volume")):
+        odd = pair(**{field: ({"h24": huge} if field == "volume" else huge)})
+        metrics = analyze_dexscreener(odd, [odd])[2]
+        assert f"{what} (the figure reported is not one a market has)" in metrics["not_checked"], field
+    # a large real market is not caught by it
+    deep = pair(liquidity={"usd": 9.9e14}, marketCap=9.9e14, volume={"h24": 9.9e14})
+    assert not any("not one a market has" in item for item in analyze_dexscreener(deep, [deep])[2]["not_checked"])
+

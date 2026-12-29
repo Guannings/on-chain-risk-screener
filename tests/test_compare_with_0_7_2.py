@@ -80,7 +80,7 @@ def test_the_figures_on_the_page_are_the_ones_the_comparison_prints(default_run)
         "HONEYPOT": [1187, 0, 0, 0, 0, 0, 0],
         "HARD PASS": [0, 4861, 0, 0, 0, 0, 0],
         "RISKY": [0, 559, 5378, 0, 0, 0, 0],
-        "clean": [0, 0, 96, 178, 178, 69, 0],
+        "clean": [0, 0, 96, 179, 178, 68, 0],
         "traceback": [457, 3852, 2968, 147, 60, 10, 0],
     }
     flagged = sum(rows["HONEYPOT"]) + sum(rows["HARD PASS"]) + sum(rows["RISKY"])
@@ -90,7 +90,7 @@ def test_the_figures_on_the_page_are_the_ones_the_comparison_prints(default_run)
     changelog = " ".join((ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split())
     assert ("On its default 20,000 answers, 0.7.2 flagged 11,985 (1,187 `HONEYPOT`, 4,861 `HARD PASS`, 5,937 "
             "`RISKY`). None of them has a lower verdict or fewer flags now; 559 of the `RISKY` ones are `HARD PASS`. "
-            "Of the 521 it called clean, 69 still are; the others are `RISKY` (96), `INCOMPLETE` (178) or `NO DATA` "
+            "Of the 521 it called clean, 68 still are; the others are `RISKY` (96), `INCOMPLETE` (179) or `NO DATA` "
             "(178). On the remaining 7,494, 0.7.2 ended in a traceback and gave no verdict; this version gives one "
             "for each, and for 10 of them it is the clean one") in readme
     assert "SCANS: 20000 generated answers." in out and "MONITOR RULES: 2000 tapes, 288980 ticks." in out

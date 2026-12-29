@@ -64,6 +64,49 @@ def raw_measure(x: Any) -> Optional[float]:
     return None if math.isnan(value) else value
 
 
+def raw_number(x: Any) -> Any:
+    """x as the number JSON gave it, for adding up: a whole number stays whole.
+
+    Python adds whole numbers exactly, however large, and 0.7.2 added the pools'
+    figures as they came. Two counts of plus and minus 10**400 therefore cancelled
+    there; turned into floats first they are infinity minus infinity, which is
+    not a number, and the flag the sum raised is lost. Returns an int, a float
+    (never not-a-number) or None. true and false are 1 and 0, as they were.
+    """
+    if x is None:
+        return None
+    if isinstance(x, bool):
+        return int(x)
+    if isinstance(x, int):
+        return x
+    return raw_measure(x)
+
+
+def total(values: Any) -> float:
+    """The sum of `raw_number` values, added in order as 0.7.2's arithmetic added them.
+
+    Whole numbers are added exactly. Where a whole number too large for a float
+    meets a float (0.7.2 ended in a traceback there), it counts as infinity.
+    The result is a float; it can be infinite, or not-a-number when infinities
+    of both signs met.
+    """
+    running: Any = 0
+    for value in values:
+        try:
+            running = running + value
+        except OverflowError:
+            running = as_float(running) + as_float(value)
+    return as_float(running)
+
+
+def as_float(x: Any) -> float:
+    """float(x), with a whole number too large to hold as plus or minus infinity."""
+    try:
+        return float(x)
+    except OverflowError:
+        return math.inf if x > 0 else -math.inf
+
+
 def booleans_as_figures(node: Any, keys: frozenset, _depth: int = 0) -> int:
     """How many true/false values sit under one of `keys`, where a figure belongs."""
     if _depth > 8:

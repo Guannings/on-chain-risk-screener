@@ -73,6 +73,11 @@ the monitor's rules never say less on any tick than they did.
   What an analyzer has found is kept when the rest of an answer cannot be
   read. The scan no longer ends in a traceback, whose exit code 1 means
   "red flags".
+- The pools' figures are added as 0.7.2 added them: whole numbers
+  exactly, however large, so two counts of plus and minus 10^400 cancel
+  and the real counts decide. A dollar figure of 10^15 or more still
+  takes part in the comparisons and is also listed as not checked, so a
+  pool reporting one is never called clean.
 - Where DexScreener gives no liquidity figure (bonding-curve pools), a
   Solana token's thin-liquidity check runs on RugCheck's figure.
 - `--buy-size`, `--max-slippage`, `--fee-bps`, `--liq` and `--lev` are
@@ -173,7 +178,7 @@ the monitor's rules never say less on any tick than they did.
 - Blog post corrected and marked as corrected.
 
 ### Tests and CI
-- 269 → 861 tests. No test can reach the network (a connection attempt
+- 269 → 867 tests. No test can reach the network (a connection attempt
   fails the test) or write to the home folder (the prep tests used to
   write to the real `~/.memecheck/journal.sqlite`).
 - CI also runs on Python 3.13 and 3.14. One new job builds the wheel,

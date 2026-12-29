@@ -651,6 +651,15 @@ def test_how_an_answer_that_is_not_what_it_should_be_is_read() -> None:
     assert analyze_honeypot(answer)[2]["is_honeypot"] is True
     assert "The text `\"false\"` in honeypot.is's verdict field is therefore a honeypot, as it was in 0.7.2" in text
     assert (ROOT / "scripts" / "compare_with_0_7_2.py").is_file() and "`scripts/compare_with_0_7_2.py`" in text
+    # whole numbers added exactly; a dollar figure beyond any market
+    from memecheck.common.analyzers import _BEYOND_ANY_MARKET
+    from memecheck.common.format import total
+
+    assert total([10 ** 400, -(10 ** 400), 7]) == 7.0
+    assert "counts of plus and minus 10^400 in two pools cancel and leave the real ones" in text
+    assert _BEYOND_ANY_MARKET == 1e15 and "A dollar figure of 10^15 or more is not one any market has" in text
+    odd = pool(liquidity={"usd": 1e15})
+    assert any("not one a market has" in item for item in analyze_dexscreener(odd, [odd])[2]["not_checked"])
 
 
 def test_the_named_kraken_schedules_against_the_default_ones() -> None:

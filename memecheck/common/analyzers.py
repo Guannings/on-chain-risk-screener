@@ -35,7 +35,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from memecheck.common.format import booleans_as_figures, fmt_num, fmt_usd, measure, number, obj, pct, raw_measure
+from memecheck.common.format import (
+    booleans_as_figures, fmt_num, fmt_usd, measure, number, obj, pct, raw_measure, raw_number, total,
+)
 from memecheck.common.sources import _liq_of  # noqa: F401 — re-exported for older imports
 from memecheck.common.verdict import (
     DEAD_VOL_LIQ_RATIO,
@@ -62,6 +64,10 @@ _RUGCHECK_FIGURES = frozenset(
 _HONEYPOT_FIGURES = frozenset({"buyTax", "sellTax"})
 
 
+# A dollar figure at or above this is not a reading of any market.
+_BEYOND_ANY_MARKET: float = 1e15
+
+
 def _note_booleans(payload: Any, keys: frozenset, not_checked: list[str]) -> None:
     n = booleans_as_figures(payload, keys)
     if n:
@@ -75,15 +81,15 @@ def unreadable(what: str, e: Exception) -> str:
     return f"the rest of {what} — the answer could not be read ({type(e).__name__})"
 
 
-def _reported(pairs: list[dict[str, Any]], block: str, key: str) -> list[float]:
-    """The values of pair[block][key] across the pools that report one."""
-    values = (raw_measure(obj(p.get(block)).get(key)) for p in pairs)
+def _reported(pairs: list[dict[str, Any]], block: str, key: str) -> list[Any]:
+    """The values of pair[block][key] across the pools that report one, as given (see `raw_number`)."""
+    values = (raw_number(obj(p.get(block)).get(key)) for p in pairs)
     return [v for v in values if v is not None]
 
 
-def _txn_count(pair: dict[str, Any], side: str) -> Optional[float]:
-    """The pool's 24-hour count of buys or sells, or None when it reports none."""
-    return raw_measure(obj(obj(pair.get("txns")).get("h24")).get(side))
+def _txn_count(pair: dict[str, Any], side: str) -> Any:
+    """The pool's 24-hour count of buys or sells as given, or None when it reports none."""
+    return raw_number(obj(obj(pair.get("txns")).get("h24")).get(side))
 
 
 def _age_hours(pairs: list[dict[str, Any]]) -> Optional[float]:
@@ -134,17 +140,17 @@ def _market(
     # A figure no pool reports is unknown (None). A figure reported as zero is zero:
     # a drained pool has $0 of liquidity, which is the thinnest there is.
     liq_reported = _reported(pairs, "liquidity", "usd")
-    raw_liq = sum(liq_reported) if liq_reported else None
+    raw_liq = total(liq_reported) if liq_reported else None
     vol_reported = _reported(pairs, "volume", "h24")
-    raw_vol = sum(vol_reported) if vol_reported else None
+    raw_vol = total(vol_reported) if vol_reported else None
     # Each side is summed over every pool that gives it, as it always was. A pool
     # that gives its sells and no readable buys therefore adds to the sells only:
     # the count that cannot be read is not assumed to balance the one that can.
     counts = [(_txn_count(p, "buys"), _txn_count(p, "sells")) for p in pairs]
     counted = [(b, s) for b, s in counts if b is not None or s is not None]
     one_sided = sum(1 for b, s in counted if b is None or s is None)
-    buys_read = sum(b for b, _s in counted if b is not None)
-    sells_read = sum(s for _b, s in counted if s is not None)
+    buys_read = total(b for b, _s in counted if b is not None)
+    sells_read = total(s for _b, s in counted if s is not None)
     # Compare the sums as read. Limit only the whole counts shown in the report.
     buys, sells = int(measure(buys_read) or 0), int(measure(sells_read) or 0)
     if number(buys_read) is None or number(sells_read) is None:
@@ -158,6 +164,12 @@ def _market(
     liq, vol24, mcap = measure(raw_liq), measure(raw_vol), measure(raw_cap)
     liq_mc = measure(raw_liq / raw_cap) if raw_liq and raw_cap and raw_cap > 0 else None
     vol_liq = measure(raw_vol / raw_liq) if raw_liq and raw_vol is not None else None
+    # A dollar figure beyond any market (10**400, 1e999) still takes part in the
+    # comparisons above and below, as it did in 0.7.2, where it made a pool look
+    # bottomless. It is not a figure a check can be said to have run on.
+    for what, raw in (("liquidity size", raw_liq), ("market cap", raw_cap), ("24h volume", raw_vol)):
+        if raw is not None and raw == raw and abs(raw) >= _BEYOND_ANY_MARKET:
+            not_checked.append(f"{what} (the figure reported is not one a market has)")
     if liq and mcap and mcap > 0 and liq_mc is None:
         not_checked.append("liquidity against market cap (indeterminate ratio)")
     if liq and vol24 is not None and vol_liq is None:

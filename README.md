@@ -272,7 +272,12 @@ aims to preserve every flag and refusal from 0.7.2.
 - a figure too large to hold (`1e999`) is read as a huge figure and
   raises the flag a huge figure raises. The scan sorts pools and computes
   ratios before limiting the numbers for display. If both sides overflow,
-  the ratio is listed under `NOT CHECKED`;
+  the ratio is listed under `NOT CHECKED`. Whole numbers are added
+  exactly, as they were, so counts of plus and minus 10^400 in two pools
+  cancel and leave the real ones. A dollar figure of 10^15 or more is
+  not one any market has: the comparisons still run on it, and it is
+  also listed under `NOT CHECKED`, so a pool that reports such a figure
+  is never called clean;
 - `true` or `false` where a figure belongs is read as 1 or 0, as
   arithmetic always read it, and is also listed under `NOT CHECKED`;
 - a yes/no field holding anything but a plain no (false, null, 0,
@@ -1713,8 +1718,8 @@ python scripts/compare_with_0_7_2.py --old /tmp/v072
 On its default 20,000 answers, 0.7.2 flagged 11,985 (1,187 `HONEYPOT`,
 4,861 `HARD PASS`, 5,937 `RISKY`). None of them has a lower verdict or
 fewer flags now; 559 of the `RISKY` ones are `HARD PASS`. Of the 521 it
-called clean, 69 still are; the others are `RISKY` (96), `INCOMPLETE`
-(178) or `NO DATA` (178). On the remaining 7,494, 0.7.2 ended in a
+called clean, 68 still are; the others are `RISKY` (96), `INCOMPLETE`
+(179) or `NO DATA` (178). On the remaining 7,494, 0.7.2 ended in a
 traceback and gave no verdict; this version gives one for each, and for
 10 of them it is the clean one. These include numeric text that can
 be read, fields outside the checks and missing data in one pool among
