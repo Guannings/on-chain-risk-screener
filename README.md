@@ -1716,8 +1716,9 @@ fewer flags now; 559 of the `RISKY` ones are `HARD PASS`. Of the 521 it
 called clean, 69 still are; the others are `RISKY` (96), `INCOMPLETE`
 (178) or `NO DATA` (178). On the remaining 7,494, 0.7.2 ended in a
 traceback and gave no verdict; this version gives one for each, and for
-10 of them it is the clean one (the field at fault is one no check
-reads, or belongs to one pool of several). On its default 2,000 tapes
+10 of them it is the clean one. These include numeric text that can
+be read, fields outside the checks and missing data in one pool among
+several. On its default 2,000 tapes
 (288,980 ticks) the rules never say less on any tick than they did: an
 alert comes on the same tick in 940 tapes, earlier in 112, and in 86
 where 0.7.2 raised none. The comparison gives both versions the same

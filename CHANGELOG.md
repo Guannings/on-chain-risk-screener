@@ -173,7 +173,7 @@ the monitor's rules never say less on any tick than they did.
 - Blog post corrected and marked as corrected.
 
 ### Tests and CI
-- 269 → 858 tests. No test can reach the network (a connection attempt
+- 269 → 861 tests. No test can reach the network (a connection attempt
   fails the test) or write to the home folder (the prep tests used to
   write to the real `~/.memecheck/journal.sqlite`).
 - CI also runs on Python 3.13 and 3.14. One new job builds the wheel,

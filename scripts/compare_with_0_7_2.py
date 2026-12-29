@@ -37,7 +37,7 @@ import random
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 SOL = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm"
 EVM = "0x1111111111111111111111111111111111111111"
@@ -321,7 +321,10 @@ def _run_version(root: Path, what: str, seed: str, n: int) -> list[dict[str, Any
     )
     if done.returncode != 0:
         raise SystemExit(f"the run of {root} failed:\n{done.stderr[-2000:]}")
-    return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+    records = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+    if len(records) != n:
+        raise ValueError(f"{root} returned {len(records)} {what}, expected {n}")
+    return records
 
 
 # ----------------------------- comparing --------------------------------------
@@ -342,12 +345,24 @@ def verdict_class(record: dict[str, Any]) -> str:
     return "NO DATA" if record["code"] == 3 else "clean"
 
 
+def _paired(
+    old: list[dict[str, Any]], new: list[dict[str, Any]], kind: str,
+) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    """Never let zip silently omit a missing result or compare unrelated inputs."""
+    if len(old) != len(new):
+        raise ValueError(f"Different {kind} counts: {len(old)} versus {len(new)}")
+    for i, (o, n) in enumerate(zip(old, new)):
+        if o["i"] != i or n["i"] != i:
+            raise ValueError(f"Mismatched {kind} at position {i}")
+        yield o, n
+
+
 def compare_scans(old: list[dict[str, Any]], new: list[dict[str, Any]], seed: str, show: int) -> int:
     table: collections.Counter = collections.Counter()
     milder: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
     fewer_flags: list[int] = []
     unverdicted_now_clean: list[int] = []
-    for o, n in zip(old, new):
+    for o, n in _paired(old, new, "scan"):
         was, now = verdict_class(o), verdict_class(n)
         table[(was, now)] += 1
         if now == "traceback":
@@ -357,7 +372,7 @@ def compare_scans(old: list[dict[str, Any]], new: list[dict[str, Any]], seed: st
                 unverdicted_now_clean.append(o["i"])
         elif RANK[now] < RANK[was] or (was == "HONEYPOT" and now != "HONEYPOT"):
             milder[(was, now)].append(o["i"])
-        elif was in ("RISKY", "HARD PASS") and now in ("RISKY", "HARD PASS") and n["flags"] < o["flags"]:
+        elif n["flags"] < o["flags"]:
             fewer_flags.append(o["i"])
     print(f"SCANS: {len(old)} generated answers.  Rows: the verdict of 0.7.2.  Columns: the verdict now.")
     print(" " * 11 + "".join(f"{name:>12s}" for name in NEW_CLASSES))
@@ -380,7 +395,7 @@ def compare_scans(old: list[dict[str, Any]], new: list[dict[str, Any]], seed: st
             print(describe(i))
     print(f"flagged or refused less than under 0.7.2: {failures}")
     print(f"0.7.2 ended in a traceback, no flag now: {len(unverdicted_now_clean)}"
-          " (nothing to compare with; the field at fault is one no check reads, or one pool of several)")
+          " (no prior verdict to compare)")
     for i in unverdicted_now_clean[:show]:
         print(describe(i))
     return failures
@@ -392,7 +407,9 @@ def compare_tapes(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> int:
 
     lower = ticks = 0
     tally: dict[str, collections.Counter] = {"an alert or more": collections.Counter(), "EXECUTE": collections.Counter()}
-    for o, n in zip(old, new):
+    for o, n in _paired(old, new, "tape"):
+        if len(o["said"]) != len(n["said"]):
+            raise ValueError(f"Different tick counts for tape {o['i']}")
         for was, now in zip(o["said"], n["said"]):
             ticks += 1
             lower += now < was

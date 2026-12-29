@@ -156,3 +156,31 @@ def test_the_comparison_refuses_a_folder_without_the_package(tmp_path: Path, cap
     with pytest.raises(SystemExit):
         compare.main([])
     assert "--old is required" in capsys.readouterr().err
+
+
+def test_fewer_flags_are_caught_even_when_the_verdict_is_honeypot(capsys) -> None:
+    old = {"i": 0, "verdict": "HONEYPOT", "flags": 2, "code": 2}
+    assert compare.compare_scans([old], [dict(old, flags=1)], "s", 0) == 1
+    assert "FEWER FLAGS NOW" in capsys.readouterr().out
+
+
+def test_the_comparison_rejects_unpaired_cases_and_ticks() -> None:
+    scan = {"i": 0, "verdict": "RISKY", "flags": 1, "code": 1}
+    tape = {"i": 0, "said": [0, 2, 2]}
+    with pytest.raises(ValueError, match="scan"):
+        compare.compare_scans([scan], [], "s", 0)
+    with pytest.raises(ValueError, match="scan"):
+        compare.compare_scans([scan], [dict(scan, i=1)], "s", 0)
+    with pytest.raises(ValueError, match="tape"):
+        compare.compare_tapes([tape], [])
+    with pytest.raises(ValueError, match="tick"):
+        compare.compare_tapes([tape], [dict(tape, said=[0, 2])])
+
+
+def test_the_worker_must_return_every_requested_case(monkeypatch) -> None:
+    def short_run(*args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout='{"i":0}\n')
+
+    monkeypatch.setattr(compare.subprocess, "run", short_run)
+    with pytest.raises(ValueError, match="expected 2"):
+        compare._run_version(ROOT, "scans", "s", 2)
